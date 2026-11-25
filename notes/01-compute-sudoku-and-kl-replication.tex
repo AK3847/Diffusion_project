@@ -1,0 +1,589 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{xltabular}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\M}{\textsc{m}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{2em}
+
+\title{How Much Compute ESPO's Sudoku and KL Experiments Need}
+\author{Project notes --- ESPO replication}
+\date{24 November 2026}
+
+\begin{document}
+\maketitle
+
+\noindent\fbox{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{\small
+All figures are estimates from counting FLOPs, not measurements. Run a short timing test (Section~\ref{sec:timing}) before committing to a plan.}}
+
+\section*{Bottom line}
+
+\begin{center}
+\resizebox{\linewidth}{!}{\begin{tabular}{lrrr}
+\toprule
+ & \multicolumn{3}{c}{GPU-hours} \\
+\cmidrule(lr){2-4}
+Experiment & A100 & RTX 6000 Ada / L40S & H100 / H200 \\
+\midrule
+Sudoku main result (Table 1, 10k steps)          & $\sim$980   & $\sim$840   & $\sim$310 \\
+Sudoku, stopped when reward plateaus ($\sim$5k steps) & $\sim$490   & $\sim$420   & $\sim$155 \\
+KL ablation (Fig.~2: $k_1,k_2,k_3$, 4k steps each) & $\sim$1{,}180 & $\sim$1{,}010 & $\sim$370 \\
+KL ablation, cut to 3k steps per run              & $\sim$880   & $\sim$760   & $\sim$280 \\
+\bottomrule
+\end{tabular}}
+\end{center}
+
+The cheapest faithful version is the shortened Sudoku run plus the shortened KL runs, about 14k steps in total. On one A100 that is roughly \textbf{57 days}; on two A100s it is about 4 weeks. \textbf{With 1--2 GPUs, replicating at the paper's batch size isn't realistic.} You will need a scaled-down setup (Section~\ref{sec:cheaper}) or to evaluate the authors' released checkpoint.
+
+\section{What the experiments are}
+
+Settings from the paper and \code{recipes/run\_sudoku\_llada.sh}:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{lL}
+\toprule
+Setting & Value \\
+\midrule
+Model & LLaDA-8B-Instruct, LoRA $r=128$, $\alpha=64$, applied to all 7 projection matrices \\
+Completions per optimizer step & 96 (16 prompts $\times$ $G=6$), from 8 GPUs $\times$ micro-batch 3 $\times$ grad-accum 4 \\
+$\mu$ (policy updates per generated batch) & 8, so new completions are generated every 8 steps \\
+Generation & 256 tokens, 128 diffusion steps (2 tokens unmasked per step), block length 32 \\
+ELBO estimate & $M=2$ Monte Carlo samples, each computed twice (coupled sampling), so 4 forward passes per estimate \\
+KL penalty & $\beta=10^{-2}$ with a reference model (the LoRA adapter switched off) \\
+Training length & Table 1: 10k steps (App.~E.2). Fig.~1 ablation: $\sim$5.5k. Fig.~2 KL ablation: $\sim$4k \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Sudoku experiment:} one ESPO run, then evaluation on 500 test puzzles at generation lengths 128, 256 and 512.
+  \item \textbf{KL experiment:} three ESPO runs that differ only in the KL estimator ($k_1$, $k_2$, $k_3$). Only training-reward curves are reported, so no evaluation is needed. The code hard-codes \code{"k2"} at \code{espo/espo\_trainer.py:199}, so running $k_1$ or $k_3$ means changing that string.
+\end{itemize}
+
+\paragraph{Sequence length.} The Sudoku prompt is about 950 characters with the chat template, roughly 350 tokens, plus 256 completion tokens. That gives $S \approx 600$ tokens.
+
+\section{FLOPs per completion}
+
+One forward pass over one sequence costs
+\[
+u = 2NS = 2 \times (8\times10^{9}) \times 600 \approx 9.6\ \text{TFLOP}.
+\]
+
+\begin{center}
+\begin{tabularx}{\linewidth}{lrL}
+\toprule
+Phase & Cost & Where it comes from \\
+\midrule
+Generation & $128u$ & 128 diffusion steps, each a full forward pass with no KV cache \\
+Old-policy ELBO & $32u$ & $\mu(8)\times M(2)\times\text{coupled}(2)$, computed once at generation time \\
+Reference ELBO (for KL) & $32u$ & same as above, with the adapter off \\
+Training & $96u$ & 32 passes $\times$ (forward + backward + checkpoint recompute $\approx 3u$). The backward pass is cheaper with LoRA because the base weights get no gradients \\
+\midrule
+\textbf{Total} & $\boldsymbol{\approx 288u}$ & $\approx 2.8$ PFLOP per completion \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Generation is about 45\% of the cost and likelihood estimation is about 55\%. Without gradient checkpointing the total is $256u$ ($\sim$11\% less), which only fits on 80GB+ cards. As a check, the paper's own formula $2ND(K+6\mu M)$ gives $224u$; it leaves out the reference-model passes.
+
+\paragraph{Completions per step.} 96 completions, each reused for $\mu=8$ steps, means 12 new completions per optimizer step. Therefore
+\[
+\text{FLOPs per 1{,}000 steps} \approx 12{,}000 \times 2.8\times10^{15} \approx 3.3\times10^{19}.
+\]
+Splitting work across GPUs doesn't change the total. Doing the paper's 96-completion step on one GPU with 32 gradient-accumulation steps costs the same FLOPs and takes $8\times$ longer than on 8 GPUs.
+
+\section{Converting FLOPs to GPU-hours}
+
+I assume \textbf{30\% of peak dense BF16 throughput}. Research code built on HF/TRL typically gets 20--40\%. At 20\%, multiply the hours below by 1.5; at 40\%, multiply by 0.75.
+
+\begin{center}
+\small
+\resizebox{\linewidth}{!}{\begin{tabular}{lrrrrrrr}
+\toprule
+GPU & VRAM (GB) & BF16 TFLOPS & h / 1k steps & Sudoku 10k & Sudoku 5k & KL $3{\times}4$k & KL $3{\times}3$k \\
+\midrule
+H100 SXM / H200        & 80 / 141 & 989            & 31  & 310   & 155 & 370   & 280 \\
+RTX PRO 6000 (Blackwell) & 96     & $\sim$500$^{\dagger}$ & 61  & 610   & 305 & 735   & 550 \\
+A100                   & 40 / 80  & 312            & 98  & 980   & 490 & 1{,}180 & 880 \\
+L40S                   & 48       & 362            & 85  & 850   & 425 & 1{,}015 & 760 \\
+RTX 6000 Ada           & 48       & 364            & 84  & 840   & 420 & 1{,}010 & 755 \\
+RTX A6000 (Ampere)     & 48       & 155            & 198 & 1{,}980 & 990 & 2{,}375 & 1{,}780 \\
+RTX 4090               & 24       & 165            & $\sim$186 & \multicolumn{4}{c}{doesn't fit (Section~\ref{sec:memory})} \\
+\bottomrule
+\end{tabular}}
+
+\smallskip
+{\footnotesize $^{\dagger}$Approximate, worked out from the FP4 spec.}
+\end{center}
+
+Wall-clock time is the GPU-hours divided by the number of GPUs (data parallel), plus a little communication overhead.
+
+\paragraph{About the name ``RTX 6000''.} It covers four different cards. The Quadro RTX 6000 (Turing, 24GB) has no BF16 and no flash-attention support, so it \textbf{can't run this code} as written. Check which one you actually have.
+
+\subsection*{Cross-check with the paper (Table 3)}
+The authors measured 5.61\,h for 100 steps of their coding run on H200s (full fine-tuning, $K=256$, $M=1$, 160 completions per step). Counting FLOPs the same way gives about $5.6\times10^{18}$ FLOP:
+\begin{itemize}
+  \item If that was \textbf{1 H200}, it ran at about 28\% of peak, which matches my 30\% assumption.
+  \item If it was \textbf{8 H200s} (their scripts use 8 processes), the code ran at only $\sim$3.5\% of peak. In that case \textbf{every number above is too low by up to $\sim8\times$}.
+\end{itemize}
+The paper doesn't say how many GPUs were used for Table 3. This uncertainty is the main reason to do the timing test in Section~\ref{sec:timing}.
+
+\section{Will it fit in memory?}\label{sec:memory}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{Lr}
+\toprule
+Item & Size \\
+\midrule
+LLaDA-8B weights (BF16) & $\sim$16 GB \\
+LoRA $r=128$ on all 7 projections: $\approx$335M parameters ($\sim$10.5M/layer $\times$ 32), FP32 weights + gradients + Adam states & $\sim$5.4 GB \\
+Training activations: micro-batch $3\times600$ tokens, with \textbf{4 forward graphs kept alive} (2 MC samples $\times$ coupled) until backward & $\sim$30 GB w/o checkpointing; a few GB with it \\
+Generation: 6 sequences with 126k-vocab logits, plus softmax and Gumbel-noise copies & a few GB \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{80GB+} (A100-80, H100, H200, PRO 6000): fits without gradient checkpointing.
+  \item \textbf{40--48GB} (A100-40, L40S, RTX 6000 Ada, A6000): fits \textbf{with gradient checkpointing}. That requires the \code{modeling\_llada.py} patch described in the repo README. Alternatively, use micro-batch 1 with more accumulation.
+  \item \textbf{24GB} (4090, 3090): weights plus adapter and optimizer already take $\sim$21.5GB, so it \textbf{doesn't fit faithfully}. It would need a 4-bit base model (QLoRA) or a smaller LoRA rank. Both change what is being replicated, because quantization noise goes straight into the ELBO ratios.
+\end{itemize}
+
+\paragraph{Disk.} The base model is 16GB. Checkpoints are saved every 500 steps (adapter plus optimizer state, a few GB each), so plan for about 50--100GB per 10k-step run.
+
+\section{Evaluation cost (Sudoku main result only)}
+
+The eval script uses $\text{gen\_length}/2$ diffusion steps and batch size 1 by default. Over 500 puzzles at lengths 128, 256 and 512, that is 64, 128 and 256 forward passes per puzzle:
+\[
+2N \times (64\cdot478 + 128\cdot606 + 256\cdot862) \times 500 \approx 2.6\times10^{18}\ \text{FLOP per checkpoint}.
+\]
+With batch size 1, expect $\sim$20--30\% efficiency: about \textbf{8--12\,h on an A100}, 3--4\,h on an H100. You need at least two evaluations (the base model and the trained model). A larger batch size will help.
+
+\section{Why RL for dLLMs is so much slower than for AR models}\label{sec:slow}
+
+GRPO on an 8B autoregressive (AR) model with the same batch and $\mu$ takes a small fraction of ESPO's time. The gap is not a single bug. It is the product of several multipliers, most of which come from \emph{the way a dLLM represents probability}. Below, each phase is counted in units of $u$ (one forward pass over one $\approx$600-token sequence), using the Sudoku settings of Section~1.
+
+\begin{center}
+\begin{tikzpicture}
+\begin{axis}[
+  xbar stacked, width=0.92\linewidth, height=4.2cm,
+  bar width=14pt, xmin=0, xmax=300,
+  symbolic y coords={ar,dllm}, ytick=data, yticklabels={AR (GRPO),dLLM (ESPO)},
+  xlabel={cost per completion, in forward-pass units $u$},
+  legend style={font=\footnotesize,at={(0.5,1.04)},anchor=south,legend columns=4,draw=none},
+  y=0.9cm, enlarge y limits=0.6,
+  nodes near coords={}, grid=major, grid style={black!8},
+]
+\addplot[fill=orange!70,draw=orange!50!black] coordinates {(1,ar) (128,dllm)};
+\addplot[fill=blue!35,draw=blue!50!black] coordinates {(1,ar) (32,dllm)};
+\addplot[fill=violet!35,draw=violet!50!black] coordinates {(1,ar) (32,dllm)};
+\addplot[fill=green!40,draw=green!40!black] coordinates {(16,ar) (96,dllm)};
+\legend{generation, old-policy likelihood, reference likelihood, training (fwd+bwd)}
+\end{axis}
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{lrrL}
+\toprule
+Phase & AR (GRPO) & dLLM (ESPO) & Why the dLLM pays more \\
+\midrule
+Generation & $\approx 1u$ & $128u$ & AR: KV cache, so each new token costs one token's worth of compute, and it stops at EOS. dLLM: 128 \emph{full} passes over all 600 tokens, always to $L=256$ \\
+Old-policy likelihood & $1u$ & $32u$ & AR: exact $\log\pi$ in one pass, computed once. dLLM: ELBO needs $M=2$ samples $\times$ 2 coupled masks, recomputed with \emph{new masks} for each of the $\mu=8$ updates \\
+Reference likelihood & $1u$ & $32u$ & same reason \\
+Training & $16u$ & $96u$ & AR: $\mu\times$ one fwd+bwd. dLLM: $\mu\times$ 4 fwd+bwd (the ELBO again), plus gradient-checkpoint recompute \\
+\midrule
+\textbf{Total} & $\boldsymbol{\approx 19u}$ & $\boldsymbol{288u}$ & $\approx 15\times$ more FLOPs per completion \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The FLOP gap is only part of it. Wall-clock time widens it further:
+
+\begin{enumerate}
+  \item \textbf{No KV cache, because LLaDA uses full bidirectional attention.} In a causal model, a token's keys and values never change once it is written, so they are cached. In LLaDA every position attends to every other, including the masked slots that change at every step. So no key or value is ever exactly fixed, not even the prompt's, and each step recomputes everything. LLaDA's ``semi-autoregressive'' sampling in blocks of 32 does not help: earlier blocks still attend to later, still-changing positions. This is the single biggest factor, since generation is about 45\% of all compute. It comes from the \emph{attention pattern}, not from diffusion as such. Section~\ref{sec:fastdllm} shows that block-diffusion models such as Fast-dLLM~v2 get an exact cache.
+  \item \textbf{Fixed-length generation.} An AR model stops at EOS. LLaDA always fills all 256 slots; a 40-token answer still pays for 216 slots of EOS padding at every one of the 128 steps.
+  \item \textbf{The likelihood is an estimate, not a lookup.} AR gives exact $\log\pi(y)$ from one pass. The ELBO is a Monte Carlo average, and noise in it is exponentiated by the importance ratio, so we pay for several samples ($M=2$) and coupled masks ($\times2$) to keep variance down. Every likelihood costs $4u$ instead of $1u$, and ESPO needs likelihoods three times (old, reference, current) for each of the $\mu$ updates.
+  \item \textbf{No inference engine.} AR RL frameworks (TRL with vLLM, verl, OpenRLHF) generate with vLLM or SGLang: paged attention, continuous batching of hundreds of sequences, fused kernels. ESPO generates with a plain PyTorch loop (\code{use\_vllm: false}) in batches of 6, with a Python loop over rows calling \code{topk} and \code{.item()} at every step (\code{espo\_trainer.py:353-357}), which forces a GPU--CPU sync each time.
+  \item \textbf{Slow learning on hard-start tasks.} On Sudoku the reward sits at $\sim$0.2 for $\sim$2.5k steps. Many groups have all six answers wrong (\code{zero\_std\_ratio} is logged but not acted on); their advantage is 0, so their training compute produces only a KL gradient. This one is about steps, not cost per step.
+\end{enumerate}
+
+\subsection*{What KV caching can and cannot buy: Fast-dLLM v1 and v2}\label{sec:fastdllm}
+
+Two NVIDIA papers in \code{papers/} attack the generation cost directly:
+\begin{itemize}
+  \item \textbf{Fast-dLLM (v1)}: Wu et al., ``Training-free Acceleration of Diffusion LLM by Enabling KV Cache and Parallel Decoding'', arXiv:2505.22618. Works \emph{on LLaDA itself}, with no training.
+  \item \textbf{Fast-dLLM v2}: Wu et al., ``Efficient Block-Diffusion LLM'', arXiv:2509.26328. Builds a \emph{new} block-diffusion model from an AR model.
+\end{itemize}
+Note that the ESPO authors chose \emph{not} to use any cache. Their FLOP analysis (Appendix~F) says partial KV caching ``will lead to the loss of downstream performance''.
+
+\subsubsection*{Fast-dLLM v1: training-free tricks for LLaDA}
+
+\paragraph{Mechanisms.}
+\begin{enumerate}
+  \item \textbf{Approximate block-wise KV cache.} Generation proceeds block by block, exactly like LLaDA's semi-autoregressive sampler.
+  \begin{itemize}
+    \item \emph{PrefixCache}: the keys and values of the prompt and finished blocks are computed once per block and reused for every step inside the current block.
+    \item \emph{DualCache}: the still-masked \emph{suffix} blocks are cached too.
+  \end{itemize}
+  The cache is refreshed after each block. Under full attention this is an \emph{approximation}, because cached tokens would have attended to tokens that changed in the meantime. The justification is empirical: keys and values of the prompt and suffix have cosine similarity close to 1 between adjacent steps within a block (their Fig.~3).
+  \item \textbf{Confidence-aware parallel decoding.} At each step, commit \emph{every} masked token whose top probability exceeds a threshold $\tau$ (default 0.9), and always at least one. LLaDA, and ESPO, instead commit a fixed number per step (2). Their Theorem~1 explains why this is safe. If each of the $n$ tokens has confidence $>1-\epsilon$ with $(n+1)\epsilon\le1$, then committing them all at once gives the same result as committing them one at a time, \emph{for greedy (argmax) decoding}. They also propose a ``factor'' rule: the largest $n$ with $(n+1)(1-c^{(n)})<f$.
+\end{enumerate}
+
+\paragraph{Results on LLaDA-8B-Instruct} (A100, batch size 1, generation length 256; their Table~1):
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Benchmark & LLaDA acc. & Fast-dLLM acc. & Throughput (tokens/s) & Speedup \\
+\midrule
+GSM8K (5-shot) & 79.3 & 78.5 & 6.7 $\to$ 54.4 & 8.1$\times$ \\
+MATH (4-shot) & 33.5 & 33.2 & 9.1 $\to$ 51.7 & 5.7$\times$ \\
+HumanEval (0-shot) & 41.5 & 43.3 & 30.5 $\to$ 114.1 & 3.7$\times$ \\
+MBPP (3-shot) & 29.4 & 28.2 & 6.0 $\to$ 44.8 & 7.5$\times$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+Each technique alone gives roughly 2.5--3.5$\times$, and they combine multiplicatively. With longer prompts and outputs the gain grows: 27.6$\times$ for 8-shot GSM8K at length 1024 with DualCache (accuracy 77.3$\to$76.0). Several findings map directly onto ESPO's setting:
+\begin{itemize}
+  \item \textbf{Cache block size 32 is their best trade-off} (Fig.~4): smaller blocks are more accurate but slower, larger ones lose accuracy. ESPO's LLaDA sampler already uses blocks of 32, so the cache fits without changing the sampler's structure.
+  \item \textbf{Threshold decoding beats ESPO's fixed 2 tokens/step.} On GSM8K, $\tau=0.9$ commits $\approx$3.25 tokens per step on average ($\approx$80 steps instead of 128), and is \emph{more} accurate than the fixed-2-per-step baseline (their Fig.~5a, read off the plot: $\approx$79 vs $\approx$75).
+  \item \textbf{Long prompts help.} Caching saves the most when the prompt is a large share of the sequence. The Sudoku prompt is $\approx$350 of $\approx$600 tokens.
+\end{itemize}
+
+\paragraph{Batch size: the part that matters for RL} (their Appendix~C.5, Fig.~9; A100, prompt 256 tokens, generation 16--64 tokens, \emph{cache only, no parallel decoding}):
+\begin{itemize}
+  \item Plain LLaDA \textbf{plateaus at $\approx$40 tokens/s from batch size $\approx$8 on}. It is already compute-bound, because every step recomputes the whole sequence. More batch does not help.
+  \item PrefixCache reaches $\approx$140--210 tokens/s at batch size 32 (about 5$\times$ LLaDA), but also flattens after batch size $\approx$8--16.
+  \item An AR model (LLaMA) keeps scaling, to $\approx$430--650 tokens/s at batch size 32.
+\end{itemize}
+They exclude parallel decoding from this comparison because in a batch it ``is affected by dummy input tokens''. My reading: a batch keeps stepping until its \emph{slowest} sequence has committed its block. That is consistent with Fast-dLLM v2's Fig.~1b, where Fast-dLLM-LLaDA with parallel decoding drops from 54.4 tokens/s at batch size 1 to 34.1 at batch size 4. \textbf{For ESPO's batched rollouts, count on the cache's $\sim$4--5$\times$; the extra gain from threshold decoding is uncertain until measured.}
+
+\subsubsection*{Fast-dLLM v2: an exact cache needs a different model}
+
+Fast-dLLM~v2 turns Qwen2.5-1.5B/7B-Instruct into a \textbf{block-diffusion} model. Attention is \emph{causal between 32-token blocks} and \emph{bidirectional within a block}, so a finished block's keys and values are final and the cache is \textbf{exact}, as in an AR model. The paper states that v1-style caches ``are not equivalent to the original computation''. Adaptation takes only $\sim$1B tokens (7B: 2.5k steps on 64 A100s, $\sim$12\,h), because the model starts from an AR model that is already causal. Results:
+\begin{itemize}
+  \item Threshold decoding at 0.9 gives 2.6$\times$ throughput on GSM8K with a marginal accuracy drop.
+  \item A sub-block DualCache adds $\sim$10--15\% at batch size 32 and nothing at batch size 1.
+  \item With everything combined, it generates 1.5$\times$ (A100) to 1.8$\times$ (H100) \emph{faster than AR Qwen2.5-7B} at batch size 64.
+\end{itemize}
+So slow generation is a property of \emph{full-attention} dLLMs, not of diffusion itself.
+
+\subsubsection*{How much generation compute each option removes (my FLOP estimate)}
+
+Assumptions: a 32-token block is $\approx0.053u$, there are 8 blocks, threshold decoding needs $\approx$10 steps per block, and a cache refresh costs one full pass per block.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{5.6cm}rrL}
+\toprule
+Generation scheme & Gen. cost & Total & Notes \\
+\midrule
+LLaDA as in ESPO & $128u$ & $288u$ & 128 full passes \\
++ threshold decoding only & $\approx80u$ & $\approx240u$ & 1.2$\times$; approx. \\
++ PrefixCache + threshold (v1) & $\approx25u$ & $\approx185u$ & 1.55$\times$; each step still runs on block + suffix \\
++ DualCache + threshold (v1) & $\approx12u$ & $\approx172u$ & 1.65$\times$; the 8 refresh passes dominate \\
+Block-diffusion, exact cache + threshold (v2) & $\approx4$--$5u$ & $\approx165u$ & 1.75$\times$; a different model \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{The catch: caching only speeds up generation.} Likelihood estimation (old policy, reference and training ELBOs, $160u$ of the $288u$) is untouched by any KV cache, because every ELBO pass runs on a \emph{freshly masked full sequence}. By Amdahl's law, the best case is about \textbf{1.75$\times$ fewer FLOPs}. Wall-clock gains should be larger: generation runs at much lower GPU efficiency than training (small batches, Python loops, compute-bound full passes), and Fast-dLLM's measured 5--8$\times$ \emph{throughput} gains reflect that. Even so, once generation is cheap, the ELBO is the bottleneck. That makes the likelihood-side savings below (shared masks, $M$, larger $\mu$) more important, not less.
+
+\subsubsection*{RL-specific caveats}
+\begin{itemize}
+  \item \textbf{Approximate cache means the rollouts come from a different sampler than the one being scored.} Rollouts would come from ``LLaDA + approximate cache + threshold'', while ESPO's ratios score them under exact LLaDA. ESPO already ignores the gap between its sampler and its ELBO (note~02); this widens it.
+  \item \textbf{Fast-dLLM's guarantees and accuracy numbers are for greedy decoding.} ESPO samples rollouts at temperature 0.9. With sampling, a confidence threshold also changes \emph{which} sampled tokens get committed early, so the rollout distribution shifts in ways nobody has measured.
+  \item \textbf{How to check cheaply:} on a few hundred Sudoku/Countdown training prompts at temperature 0.9 and batch size 6, compare base LLaDA with and without Fast-dLLM on (a) mean reward, (b) diversity within each group of 6 (the reward standard deviation), and (c) the ELBO of the generated answers. If these match, use it for rollouts; if not, report it as an ablation.
+\end{itemize}
+
+\subsubsection*{Could LLaDA itself be made block-causal, for an exact cache? (feasibility)}
+
+The idea is to apply Fast-dLLM~v2's attention pattern to LLaDA instead of Qwen. I checked LLaDA's \code{modeling\_llada.py} on HuggingFace:
+\begin{itemize}
+  \item \textbf{Custom masks are supported.} \code{forward()} accepts a 4D \code{attention\_bias} (bool or float), so a block-causal mask is just a tensor.
+  \item \textbf{KV-cache plumbing exists but is switched off.} The code inherits OLMo's \code{layer\_past} and \code{use\_cache} and RoPE offset handling, blocked by one assert: ``The kvcache is not suppotred for MDM.'' With block-causal attention it would be valid to remove it.
+  \item \textbf{Cost of a mask:} flash-attention is used only without a mask, so the code falls back to SDPA, which is slower but fine at $\sim$900 tokens.
+\end{itemize}
+
+\paragraph{The unknown.} v2 needed only $\sim$1B tokens because it started from a \emph{causal} model. LLaDA was trained with full attention. Indirect evidence suggests the loss is small: Fast-dLLM v1's cache freezes earlier blocks too and costs only $\sim$1 point, and cosine similarities are near 1. But block-causal LLaDA has not been measured.
+
+\paragraph{The payoff is mostly scientific, not speed.} An exact block-wise ELBO needs each noisy block to see \emph{clean} earlier blocks. v2 does this by feeding the noisy and the clean answer side by side ($\approx$860 tokens instead of 600), so each ELBO pass costs $\approx1.44\times$ more. Net: $\approx288u\to238u$, only $\sim$1.2$\times$ in FLOPs, which is worse than v1's DualCache. What it buys instead:
+\begin{itemize}
+  \item an \textbf{exact factorization} $\log\pi(y\mid x)=\sum_b\log\pi(y_b\mid x,y_{<b})$, in which each block's ELBO is a real bound on a real conditional;
+  \item \textbf{block-level importance ratios}, a principled middle ground between token-level (which the paper shows collapses) and sequence-level (ESPO);
+  \item a tighter bound, and rollouts that come exactly from the model being scored.
+\end{itemize}
+This is a strong ``improve ESPO'' direction, not a replication shortcut.
+
+\paragraph{Staged plan (one A100).}
+\begin{enumerate}
+  \item \textbf{Go/no-go} (under 10 GPU-hours): evaluate LLaDA zero-shot with the block-causal mask on $\sim$200 Sudoku/Countdown/GSM8K problems against normal LLaDA.
+  \item \textbf{Only if it drops by more than $\sim$2 points:} LoRA adaptation with the block-causal mask, at $\approx$19 A100-hours per 100M tokens (my estimate). v2 used 1B tokens from an AR start; LLaDA probably needs fewer.
+  \item \textbf{Engineering:} a cached block sampler and a block-wise \code{\_get\_elbo}. Verify that cached and uncached outputs match exactly at temperature 0.
+  \item \textbf{Experiments:} ESPO on LLaDA (baseline) vs ESPO on block-causal LLaDA vs block-level ratios, all at the same reduced budget.
+\end{enumerate}
+
+\subsection*{Solutions}
+
+Savings are rough, relative to the 288$u$ per completion above, and they mostly stack. \textbf{Exact} means the method is unchanged; \textbf{approx.} means the estimator or sampler changes and should be checked against a baseline run.
+
+{
+\small
+\begin{xltabular}{\linewidth}{>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{2.3cm}L}
+\toprule
+Change & Saving & Notes \\
+\midrule
+\endhead
+\multicolumn{3}{l}{\textit{Generation (45\% of cost)}} \\
+Batch more sequences per generation call; vectorize the per-row \code{topk}; \code{torch.compile} & 1.5--2$\times$ on generation (guess) & \textbf{Exact.} Raises efficiency, not FLOPs. The easiest first step. \\
+Stop early once a whole block decodes to EOS & up to $\sim$2$\times$ on short answers & \textbf{Exact} in effect (padding is all EOS), assuming the model doesn't write content after EOS blocks. Check that. \\
+Fewer diffusion steps (128$\to$64, i.e.\ 4 tokens/step) & $-22\%$ & \textbf{Approx.} Lower sample quality; also changes what the policy is. \\
+Fast-dLLM v1 on LLaDA: approximate PrefixCache/DualCache (block 32) & generation $\approx128u\to12$--$25u$; $\sim$4--5$\times$ throughput at batch $\ge$8 (their App.~C.5) & \textbf{Approx.}, training-free, and fits ESPO's 32-token blocks. Within 1--2 points on greedy benchmarks; adds a sampler mismatch in RL. Measure it first (see caveats). \\
+Confidence-threshold parallel decoding ($\tau=0.9$) instead of a fixed 2 tokens/step & 128$\to\approx$80 steps; 2.5--3.3$\times$ throughput at batch size 1 & \textbf{Approx.} More accurate than fixed-2/step on greedy GSM8K, but the gain shrinks in batches and is untested with sampling at temperature 0.9. \\
+Switch to a block-diffusion model with an exact block cache (Fast-dLLM v2, or block-causal LLaDA) & generation $\approx4$--$5u$ & \textbf{Different experiment.} Exact cache and no sampler mismatch, but not a replication; needs a block-wise ELBO, which costs $\sim$1.44$\times$ per pass. \\
+Shorter generation length (256$\to$128) for Sudoku & $\sim$1.5$\times$ overall & \textbf{Approx.} Table 1's best Sudoku score is at 128. \\
+\midrule
+\multicolumn{3}{l}{\textit{Likelihood estimation (55\% of cost)}} \\
+Reuse the \emph{same} masks for all $\mu$ updates, so old and ref ELBOs are computed once & $-19\%$ (64$u\to$8$u$) & \textbf{Approx.} Less mask diversity across updates; the shared-mask (antithetic) property still holds. A good candidate for your ``improvement'' experiments. \\
+$M=2\to1$ & $-28\%$ & \textbf{Approx.} The paper's Fig.~4: Sudoku jumps $\sim$1k steps later. \\
+Drop coupled sampling & $-28\%$ & \textbf{Approx.} Higher-variance ELBO; probably worse than $M{=}1$ with coupling. \\
+Gradient checkpointing off (80GB+ only) & $-11\%$ & \textbf{Exact.} \\
+$\beta=0$ (no KL, as in DAPO) & $-11\%$ & \textbf{Approx.} Changes the objective; the paper doesn't test $\beta=0$. \\
+\midrule
+\multicolumn{3}{l}{\textit{Amortization and sample efficiency}} \\
+Larger $\mu$ (8$\to$24) & $\sim -30\%$ per step & \textbf{Approx.} Generation is spread over more updates. Paper Fig.~5: Sudoku and Countdown converge similarly for $\mu$ up to 24--48. \\
+Skip groups with zero reward variance (dynamic sampling) & proportional to their share & \textbf{Approx.} Their only gradient is the KL. Directly targets the Sudoku plateau. \\
+Short cold-start SFT on solved puzzles before RL & could remove most of the $\sim$2.5k-step plateau & Changes the starting point; report it separately. \\
+\bottomrule
+\end{xltabular}
+}
+
+\paragraph{What to try first.} Fix the generation loop (exact, free). Then measure. Then try shared masks across $\mu$ and larger $\mu$. Both cut cost by 20--30\% each, and both are natural ablations for the ``fewer steps / less compute'' improvement goal on your slides. Next, Fast-dLLM~v1 on LLaDA is the cheapest big win for wall-clock time: it is training-free and uses the same 32-token blocks. Adopt it only after the reward/diversity/ELBO check in the caveats, and expect at most $\sim$1.7$\times$ in FLOPs, because the ELBO passes dominate once generation is cheap. Once rollouts are cheap, likelihood estimation is $\sim$90\% of the compute; Section~\ref{sec:likelihood} goes through how to cut it. Block-causal LLaDA (exact cache, block-level ratios) is the most interesting \emph{research} direction, but treat it as an extension with its own go/no-go test, not as part of the replication.
+
+\section{Making likelihood estimation cheaper}\label{sec:likelihood}
+
+\subsection*{Where the compute goes once rollouts use Fast-dLLM v1}
+
+With Fast-dLLM~v1 rollouts (DualCache or PrefixCache plus threshold decoding), generation drops from $128u$ to roughly $12$--$25u$. I take $\approx15u$ below. Everything else is likelihood estimation:
+\begin{center}
+\small
+\begin{tabular}{lrrl}
+\toprule
+Phase & Cost & Share & Formula \\
+\midrule
+Generation (Fast-dLLM v1) & $\approx15u$ & 9\% & \\
+Old-policy ELBO (no grad) & $32u$ & 18\% & $2\mu M\,c_{\text{ng}}$ \\
+Reference ELBO (no grad) & $32u$ & 18\% & $2\mu M\,c_{\text{ng}}$ \\
+Training ELBO (fwd + bwd + recompute) & $96u$ & 55\% & $2\mu M\,c_{\text{g}}$ \\
+\midrule
+\textbf{Total} & $\boldsymbol{\approx175u}$ & & likelihood $=160u\approx\textbf{91\%}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+Here $\mu=8$ updates per batch and $M=2$ Monte Carlo samples. The factor 2 is coupled sampling. $c_{\text{ng}}=1u$ is a no-grad pass, and $c_{\text{g}}\approx3u$ is a training pass (forward + backward + gradient-checkpoint recompute; $2u$ without checkpointing).
+
+\paragraph{Notation.} Let $\xi=(l,S)$ be one draw of mask randomness: a number $l$ and a random set $S\subset\{1..L\}$ of $l$ positions. Write $y^{(S)}$ for $y$ with the positions in $S$ replaced by \M. One coupled Monte Carlo sample is
+\[
+\ell_\theta(\xi)=\tfrac12\Big[\tfrac{L}{l}\sum_{i\in S}\log p_\theta\big(y^i\mid y^{(S)},x\big)+\tfrac{L}{L-l}\sum_{i\notin S}\log p_\theta\big(y^i\mid y^{(S^c)},x\big)\Big],
+\]
+up to the exact $L$ vs.\ $L{+}1$ weights used in the code. The ELBO estimate is $\hat{\mathcal L}_\theta=\frac1M\sum_m\ell_\theta(\xi^m)$, which costs $2M$ passes. At update $j$, ESPO uses fresh masks $\xi_j$ and the ratio
+\[
+\rho_j=\exp\!\Big(\tfrac1L\big[\hat{\mathcal L}_\theta(\xi_j)-\hat{\mathcal L}_{\theta_{\text{old}}}(\xi_j)\big]\Big).
+\]
+This is why old and reference ELBOs are each recomputed $\mu$ times: \emph{every update brings new masks}.
+
+Below, \textbf{exact} means the estimator is unchanged and only the compute changes. \textbf{Approx.} means the estimator changes and needs an ablation against the baseline. Savings are given relative to the 175$u$ budget.
+
+%-------------------------------------------------------------
+\subsection*{L1. Get the old-policy ELBO for free at the first update (exact)}
+
+At update $j=1$ no optimizer step has happened yet, so $\theta=\theta_{\text{old}}$ and
+\[
+\hat{\mathcal L}_{\theta_{\text{old}}}(\xi_1)=\operatorname{stopgrad}\big(\hat{\mathcal L}_\theta(\xi_1)\big),\qquad\rho_1\equiv1.
+\]
+The training forward pass of update 1 already computes it. With gradient accumulation this still holds: every micro-batch of update 1 runs before the first \code{optimizer.step()}.
+\begin{itemize}
+  \item \textbf{Saving:} $2M\,c_{\text{ng}}=4u$ ($\approx$2\%). It is small on its own but becomes large combined with L2.
+  \item \textbf{Prerequisite: set \code{lora\_dropout: 0}.} The config uses $0.05$ (\code{recipes/train.yaml:9}), and the old-policy ELBO is computed while the model is in training mode (\code{espo\_trainer.py:508}), so dropout is active there. Today, $\rho_1$ is therefore \emph{not} exactly 1: the old and current passes draw different dropout masks. This adds noise to every ratio, and turning it off is worth doing regardless.
+\end{itemize}
+
+%-------------------------------------------------------------
+\subsection*{L2. Share the masks across the $\mu$ updates (approx.)}
+
+Use the same masks for all updates of a batch: $\xi_j^m=\xi^m$ for $j=1..\mu$. Then the old and reference ELBOs are computed \emph{once} per completion instead of $\mu$ times:
+\[
+C_{\text{old}}:\ 2\mu M\,c_{\text{ng}}\ \to\ 0\ \text{(with L1)},\qquad C_{\text{ref}}:\ 2\mu M\,c_{\text{ng}}\ \to\ 2M\,c_{\text{ng}}.
+\]
+\begin{itemize}
+  \item \textbf{Saving:} $32u+28u=60u$, so $175u\to115u$ (\textbf{1.5$\times$}).
+  \item \textbf{What changes.} Each update's gradient is still an unbiased estimate of $\nabla\mathcal L_\theta$, since $\mathbb E_\xi[\nabla\ell_\theta(\xi)]=\nabla\mathcal L_\theta$. But the $\mu$ updates all optimize the \emph{same} noisy surrogate, so their noise is correlated, and the policy can partly ``fit the masks'': it raises $\log p$ at the specific masked positions and contexts that were drawn. The clip on $\rho$, computed on the same masks, limits this, and with LoRA at learning rate $3\times10^{-6}$ the drift over 8 updates is small. The common-random-number (antithetic) cancellation between $\theta$ and $\theta_{\text{old}}$ is fully preserved.
+  \item \textbf{Middle ground.} Refresh the masks every $r$ updates. The old and reference costs then scale as $\mu/r$.
+  \item \textbf{How to validate:} compare reward curves and \code{clip\_ratio} against the baseline on Countdown, the fastest task. This is a natural ablation for your ``same reward with less compute'' goal.
+\end{itemize}
+
+%-------------------------------------------------------------
+\subsection*{L3. A cheaper reference / KL term}
+
+The KL term uses $\widehat{\mathrm{KL}}_{k_2}=\tfrac12\hat\Delta^2$ with $\hat\Delta=\hat{\mathcal L}_\theta(\xi)-\hat{\mathcal L}_{\text{ref}}(\xi)$, weighted by a small $\beta$ ($10^{-2}$ for Sudoku, $3\times10^{-3}$ for Countdown).
+
+\paragraph{(a) Fewer samples for the reference (approx.).} Compute $\hat{\mathcal L}_{\text{ref}}$ with $M_{\text{ref}}=1$ on the shared masks, which costs $2u$ instead of $4u$ after L2 (or $32u\to2u$ without L2). The cost of this is noise. Monte Carlo noise in $\hat\Delta$ biases the KL \emph{value} upwards,
+\[
+\mathbb E\big[\tfrac12\hat\Delta^2\big]=\tfrac12\Delta^2+\tfrac12\operatorname{Var}(\hat\Delta),
+\]
+and the gradient $\hat\Delta\,\nabla\hat{\mathcal L}_\theta$ picks up a covariance term. Both effects already exist with $M=2$; fewer samples make them larger. Because $\beta$ is small, this is likely tolerable. Monitor the logged \code{kl} curve.
+
+\paragraph{(b) Drop the KL ($\beta=0$): not recommended.} It saves the whole reference cost, and DAPO and Dr.~GRPO do this for AR models. But the paper's $k_1$ run is a warning. By the paper's own argument, its KL gradient is zero in expectation, which amounts to $\beta=0$, and it collapsed on Sudoku (their Fig.~2). The clip on $\rho$ limits each update but not cumulative drift.
+
+\paragraph{(c) Regularize in weight space instead (approx.; zero forward cost).} With LoRA, the policy differs from the reference only through $\Delta W=\tfrac{\alpha}{r}BA$. A proximal penalty $\tfrac{\lambda}{2}\sum_{\text{layers}}\lVert\tfrac{\alpha}{r}B A\rVert_F^2$ needs no forward pass at all, which saves the entire $32u$. It does not measure the change in the \emph{distribution} of outputs, so it is a different regularizer, not a cheaper KL. Treat it as an ablation, best compared with (a).
+
+%-------------------------------------------------------------
+\subsection*{L4. Exact efficiency fixes inside each pass}
+
+\paragraph{(a) Compute vocabulary logits only where they are scored.} The function \code{get\_logits}, at \code{espo\_trainer.py:363}, computes logits over all $S\approx606$ positions, prompt included, and then keeps the answer part. Only the \emph{masked answer positions} are used: about $L/2=128$ per pass on average across a coupled pair. The output layer is $4096\times126{,}464\approx0.52$B parameters, $\approx6.5\%$ of per-token FLOPs. Computing it only on the $\approx21\%$ of positions that are scored saves
+\[
+(1-128/606)\times6.5\%\approx\mathbf{5\%}\ \text{of every likelihood pass}\quad(\approx8u).
+\]
+The bigger win is memory. One pass materializes $3\times606\times126{,}464$ logits ($\approx460$MB in bf16, more after the FP32 upcast in cross-entropy), and 4 passes are kept alive until backward. A fused linear + cross-entropy kernel never materializes logits. \code{liger-kernel} is already a dependency in \code{setup.py} but is not used in \code{espo/}.
+
+\paragraph{(b) Larger batches per pass.} Freed memory lets the $M$ samples and the coupled pair run as one batched forward pass instead of the current Python loop (\code{\_get\_elbo\_mc}), and allows a larger micro-batch. This does not change FLOPs but improves GPU utilization. I won't guess a number; measure it.
+
+\paragraph{(c) Gradient checkpointing only if needed.} On 80GB+ cards, turning it off gives $c_{\text{g}}=3u\to2u$, so training drops from $96u$ to $64u$ ($-18\%$ of the total). Fixes (a) and (b) may make this possible on 48GB cards too.
+
+%-------------------------------------------------------------
+\subsection*{L5. Compute the prompt once and reuse it across ELBO passes (approx., large)}
+
+\paragraph{Observation.} The prompt is never masked and never scored, yet every ELBO pass recomputes it. For Sudoku it is $P\approx350$ of $S\approx606$ tokens, which is \textbf{58\% of every pass}.
+
+\paragraph{Idea.} Change the attention mask so that \textbf{prompt tokens do not attend to answer tokens}; answer tokens still see everything. Under that mask, the prompt's keys and values do not depend on the answer or its mask pattern. They can then be computed \emph{once} per completion and reused by all $k$ passes that share it, as a prefix KV cache. The answer-only passes use LLaDA's existing \code{layer\_past} plumbing (the assert noted in Section~\ref{sec:fastdllm} has to be removed). The cache is then \emph{exact} for the masked model.
+\begin{itemize}
+  \item \textbf{Training passes:} compute the prompt once \emph{with} gradient per micro-batch and reuse it across the $2M$ answer passes. Backprop accumulates through the shared prompt activations, so gradients are exact for the modified model.
+  \item \textbf{Consistency:} the same mask must be used for $\theta$, $\theta_{\text{old}}$ and the reference, so the antithetic cancellation still holds. Ideally it is also used for rollouts: Fast-dLLM's PrefixCache with the prompt never refreshed is exactly this model.
+\end{itemize}
+
+\paragraph{Cost.} With $k$ passes sharing one prompt, the cost goes from $k$ units to $(P+kL)/S$ units:
+\[
+\text{saving}=1-\frac{P+kL}{k\,(P+L)}.
+\]
+For Sudoku ($P{=}350$, $L{=}256$) with $k{=}4$ ($M{=}2$, coupled), this is $1-\frac{350+1024}{4\times606}=\mathbf{43\%}$ of all likelihood compute. Attention over the cached keys adds a little; I ignore it. Applied to the post-L2 budget, training drops from $\approx91u$ to $\approx52u$. Countdown's prompt is shorter, so the saving is smaller there. Use the formula with the measured $P$.
+
+\paragraph{Risk and go/no-go.} This changes LLaDA zero-shot. In the real model, prompt tokens do attend to the answer. There is indirect evidence that the effect is small: Fast-dLLM's prompt-cache heatmaps show prompt keys and values staying very similar while the answer changes (their Fig.~3a). The test is cheap and eval-only: run LLaDA with the prompt-blind-to-answer mask on $\sim$200 problems per task. If accuracy holds within $\sim$1 point, use it everywhere: rollouts, old, reference and training.
+
+%-------------------------------------------------------------
+\subsection*{L6. Fewer Monte Carlo samples ($M=2\to1$), made safer by better estimators}
+
+\paragraph{Direct saving.} Every likelihood term halves: $160u\to80u$, and $175u\to95u$ (1.85$\times$). The paper measured the cost of this in steps (their Fig.~4). On Countdown the difference is negligible. On Sudoku, $M{=}1$ makes its jump at $\sim$3.5k steps instead of $\sim$2.5k, about 1.4$\times$ more steps, so the net saving there is $\approx1.85/1.4\approx1.3\times$.
+
+\paragraph{Making one sample as good as two.} The quantity whose noise matters is the ratio's log-difference $\hat\Delta_{\text{old}}=\hat{\mathcal L}_\theta(\xi)-\hat{\mathcal L}_{\theta_{\text{old}}}(\xi)$ (shared masks), not the ELBO itself. Three tools:
+\begin{enumerate}
+  \item \textbf{Stratify $l$ across the batch.} This is already done: \code{forward\_process} (\code{espo\_trainer.py:62}) spreads the $l$ values evenly over the micro-batch with one random offset, $l_b=\big(k+b\,\tfrac{L+1}{B}\big)\bmod(L+1)$. Make sure the micro-batch stays large enough for stratification to matter; with 3 sequences it barely does. L4 helps here.
+  \item \textbf{Importance-sample $l$.} The ELBO is $\mathcal L=\frac1L\sum_{l}f(l)$, where $f(l)=\mathbb E_{S\mid l}\big[\tfrac{L}{l}\sum_{i\in S}\log p\big]$. Draw $l\sim q$ instead of uniformly and reweight:
+  \[
+  \hat{\mathcal L}=\frac{\hat f(l)}{L\,q(l)},\qquad q^\star(l)\propto\sqrt{\mathbb E\big[\hat f(l)^2\big]}\quad\text{(variance-minimizing)}.
+  \]
+  For the ratio, use $\hat\Delta(l)$ in place of $\hat f(l)$. The second moments can be tracked per $l$-bucket from quantities computed anyway every iteration, so there is no extra forward cost. Small $l$ carries the large weight $L/l$ on only a few scored tokens, so I expect the variance to concentrate there. This is unverified: log $\hat\Delta$ per $l$-bucket for a few hundred steps first, and adopt it only if the variance is uneven.
+  \item \textbf{Keep the coupled pair, drop the second sample.} $M{=}1$ with coupling (2 passes) scores every token once. That is likely better than $M{=}2$ without coupling (also 2 passes), which scores each token in only about half the samples. The paper does not ablate this; it is cheap to test.
+\end{enumerate}
+
+%-------------------------------------------------------------
+\subsection*{L7. Normalize by the real answer length; optionally drop the padding (estimator fix + approx. saving)}
+
+\paragraph{Estimator fix.} ESPO divides the log-ratio by $L=256$, the full canvas, but a short answer followed by EOS padding has only $L_{\text{eff}}$ meaningful tokens. Padding tokens are predicted with near certainty, so they add almost nothing to $\hat\Delta$, and the per-token drift is underestimated by a factor $L_{\text{eff}}/L$. The fix is
+\[
+\rho=\exp\!\big(\hat\Delta/L_{\text{eff}}\big),\qquad L_{\text{eff}}=\text{(index of first EOS)}+1.
+\]
+This makes the clip range mean the same thing for short and long answers. It costs no compute, and it is a clean ``improvement'' ablation in its own right.
+
+\paragraph{Optional saving (approx.).} Truncate the \emph{input} to the prompt plus $L_{\text{eff}}$, rounded up to the 32-token block. Every likelihood pass then shrinks from $S=P+L$ to $P+L_{\text{eff}}$. For example, $L_{\text{eff}}\approx128$ saves $\approx21\%$ on all likelihood passes. The model then sees a shorter canvas than during generation, which is a distribution shift. Check the logged \code{completion\_length} first: if answers usually fill most of the 256 slots, there is nothing to gain.
+
+%-------------------------------------------------------------
+\subsection*{L8. (Speculative) reuse the generation pass as the old-policy likelihood}
+
+LLaDA never re-masks a committed token, so every intermediate generation state $y_{t_k}$ is a masked version of the final answer. The forward passes made during generation have already evaluated $p_{\theta_{\text{old}}}$ on these states. The obstacle is that the final tokens are unknown at the time, and storing full logits is impossible ($\sim$50\,GB per batch of 6). Storing the final hidden state $h$ and the log-normalizer per position is enough, though ($\approx$1.6\,GB per batch of 6):
+\[
+\log p_{\theta_{\text{old}}}(y^i\mid y_{t_k})=h_{t_k}^{i\top}w_{y^i}-\operatorname{logsumexp}_v\big(h_{t_k}^{i\top}w_v\big).
+\]
+This gives an \emph{order-specific} likelihood along the sampler's own path, rather than the random-order ELBO, and it would \emph{close} the sampler/ELBO mismatch described in note~02. The cost: $\theta$ must then be scored on the same stored states. The estimator differs from ESPO's, its variance is untested, and with Fast-dLLM the stored states are themselves approximate. After L1+L2, the old-policy ELBO is already free, so the value here is the principled match between sampler and likelihood, not compute. Consider it a research idea, not an optimization.
+
+%-------------------------------------------------------------
+\subsection*{Putting it together}
+
+\begin{center}
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, width=0.82\linewidth, height=6.6cm, bar width=9pt,
+  xmin=0, xmax=320,
+  symbolic y coords={s6,s5,s4,s3,s2,s1,s0}, ytick=data,
+  yticklabels={{ESPO as published},{+ Fast-dLLM v1 rollouts},{+ exact fixes (L1, L4)},{+ shared masks (L2)},{+ cheaper ref (L3a)},{+ prompt reuse (L5)},{+ $M{=}1$ (L6)}},
+  yticklabel style={font=\footnotesize},
+  xlabel={cost per completion ($u$)},
+  nodes near coords, nodes near coords style={font=\footnotesize},
+  grid=major, grid style={black!8}, enlarge y limits=0.08,
+]
+\addplot[fill=blue!40,draw=blue!50!black] coordinates {(288,s0) (175,s1) (163,s2) (110,s3) (108,s4) (69,s5) (49,s6)};
+\end{axis}
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.3cm}rrrL}
+\toprule
+Step (cumulative) & Cost & vs.\ 288$u$ & vs.\ 175$u$ & Status \\
+\midrule
+ESPO as published & 288$u$ & 1.0$\times$ & --- & baseline \\
++ Fast-dLLM v1 rollouts & 175$u$ & 1.65$\times$ & 1.0$\times$ & approx.; validate sampler (Section~\ref{sec:fastdllm}) \\
++ L1, L4 (free old ELBO, logits only where scored) & 163$u$ & 1.8$\times$ & 1.07$\times$ & exact; also better memory and batching \\
++ L2 shared masks & 110$u$ & 2.6$\times$ & 1.6$\times$ & approx.; ablate \\
++ L3a reference with $M{=}1$ & 108$u$ & 2.7$\times$ & 1.6$\times$ & approx.; watch KL \\
++ L5 prompt computed once & 69$u$ & 4.2$\times$ & 2.5$\times$ & approx.; go/no-go eval first \\
++ L6 $M{=}1$ & 49$u$ & 5.9$\times$ & 3.6$\times$ & approx.; Sudoku needs $\sim$1.4$\times$ more steps \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+These are FLOP estimates. The realized wall-clock gain also depends on GPU utilization, which L4 improves and these numbers do not include. Separately, $\mu$ trades against the shared-mask savings: once old and reference ELBOs are computed once per batch (L2), a larger $\mu$ amortizes them \emph{and} generation over more updates.
+
+\paragraph{Suggested order.} (1) L1 + L4 + \code{lora\_dropout: 0}: exact, so just do them. (2) L2: the most compute per unit of risk; ablate on Countdown. (3) L5 go/no-go eval: it is cheap, and if it passes it is the single biggest saving. (4) L3a and L7. (5) L6 last, because the paper already shows its cost in steps on Sudoku. Every approximate step should be reported as an ablation against plain ESPO at an equal compute budget. That comparison is the ``same reward, less compute'' result.
+
+\section{Ways to bring this within 1--2 GPUs}\label{sec:cheaper}
+
+Roughly from most to least faithful:
+\begin{enumerate}
+  \item \textbf{Evaluate the released \code{GSAI-ML/ESPO-Sudoku} adapter.} This checks Table 1's Sudoku row for about 10 A100-hours with no training.
+  \item \textbf{Use a smaller batch per step}, e.g.\ 24 completions (4 prompts $\times$ 6) instead of 96. That is $4\times$ cheaper per step. Curves will be noisier, and the $\sim$2.5k-step plateau may not happen at the same step.
+  \item \textbf{Train with 128-token completions} instead of 256. Table 1's best Sudoku score is at length 128 (92.7). This cuts $S$ from $\sim$600 to $\sim$480 tokens and halves the generation steps, for about $1.5\times$ savings.
+  \item \textbf{Use 64 diffusion steps during training generation} instead of 128 (4 tokens per step). Generation is $\sim$45\% of the cost, so this saves up to $\sim1.3\times$. Sample quality may drop.
+  \item \textbf{Use $M=1$} instead of 2. That saves $\sim1.4\times$ per step, but Fig.~4 shows Sudoku needs about 1{,}000 more steps to make its jump.
+  \item \textbf{KL ablation:} run $k_1$ and $k_3$ only until their failure is visible ($k_1$ collapses at $\sim$2--2.5k steps; $k_3$ stays flat), and run $k_2$ to $\sim$3k steps.
+\end{enumerate}
+
+Combining options 2--4 makes each step \textbf{$\sim$6--7$\times$ cheaper}, about \textbf{15 A100-hours per 1k steps}. A 5k-step Sudoku run would take $\sim$3 days on one A100, and the 3-run KL ablation at 3k steps $\sim$5.5 days. These would be scaled-down replications and should be reported that way.
+
+\section{Before committing: a timing test}\label{sec:timing}
+
+Run the real Sudoku configuration on your GPU for \textbf{16 optimizer steps} (2 generation rounds) and record:
+\begin{itemize}
+  \item seconds per generation round and seconds per optimizer step;
+  \item peak memory (\code{torch.cuda.max\_memory\_allocated}).
+\end{itemize}
+Then
+\[
+\text{hours per 1k steps} = \frac{\text{measured seconds per 8 steps}}{8} \times \frac{1000}{3600},
+\]
+scaled up to the paper's 96-completion batch if you ran a smaller one. This replaces the 30\% guess and settles the Table 3 question.
+
+\end{document}
