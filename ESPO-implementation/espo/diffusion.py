@@ -376,18 +376,14 @@ def generate(
             x0 = torch.where(step_block_mask, x0, x[:, start_idx:end_idx])
             confidence = torch.where(step_block_mask, x0_p, float("-inf"))
 
-            transfer_index = torch.zeros_like(x0, dtype=torch.bool)
             if confidence_threshold is not None:
-                for b in range(bs):
-                    if not step_block_mask[b].any():
-                        continue
-                    above = step_block_mask[b] & (x0_p[b] >= confidence_threshold)
-                    if above.any():
-                        transfer_index[b] = above
-                    else:
-                        best_idx = int(torch.argmax(confidence[b]).item())
-                        transfer_index[b, best_idx] = True
+                above = step_block_mask & (x0_p >= confidence_threshold)
+                has_above = above.any(dim=1, keepdim=True)
+                best_idx = torch.argmax(confidence, dim=1, keepdim=True)
+                best_one_hot = torch.zeros_like(step_block_mask).scatter_(1, best_idx, True) & step_block_mask
+                transfer_index = torch.where(has_above, above, best_one_hot)
             else:
+                transfer_index = torch.zeros_like(x0, dtype=torch.bool)
                 for b in range(bs):
                     k = int(num_transfer_tokens[b, step_idx].item())
                     if k > 0:

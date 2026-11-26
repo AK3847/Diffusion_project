@@ -238,6 +238,14 @@ def test_sudoku_generator_and_scorer():
     rew_hack, exact_hack = score_completion("sudoku", "<answer>\n2431312412434312\n</answer>", hack_meta)
     assert rew_hack < 0.05 and exact_hack is False
 
+    # Echoing the unsolved puzzle with '0's must receive 0.0
+    rew_echo, exact_echo = score_completion("sudoku", "<answer>\n1002000423410023\n</answer>", hack_meta)
+    assert rew_echo == 0.0 and exact_echo is False
+
+    # Genuine partial attempt (8/9 given clues, 5/7 empty cells) gets strong smooth signal
+    rew_good, exact_good = score_completion("sudoku", "<answer>\n1432321423414411\n</answer>", hack_meta)
+    assert rew_good > 0.50 and exact_good is False
+
 
 def test_countdown_generator_and_scorer():
     samples = generate_countdown_samples(5, seed=7)

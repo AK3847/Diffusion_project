@@ -46,6 +46,9 @@ class ESPOTrainer:
         self.task_name = task_name
         self.cfg = config
         self.device = next(model.parameters()).device
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
 
         trainable_params = [p for p in model.parameters() if p.requires_grad]
         if not trainable_params:
@@ -295,102 +298,112 @@ class ESPOTrainer:
                 advantages = (grouped - grouped.mean(dim=1, keepdim=True)).reshape(-1)
 
                 # 3. Pre-sample MC mask seeds (num_iterations x num_mc) for antithetic sharing
-                iter_seeds = [
-                    [rng.randint(0, 2**31 - 1) for _ in range(self.cfg.num_mc)]
-                    for _ in range(self.cfg.num_iterations)
-                ]
-
-                # 4. Precompute old-policy & reference-policy ELBOs (no grad)
-                old_elbos_per_iter: list[torch.Tensor] = []
-                ref_elbos_per_iter: list[Optional[torch.Tensor]] = []
-                with torch.no_grad():
-                    for seeds in iter_seeds:
-                        old_chunks = []
-                        ref_chunks = []
-                        for start in range(0, total_rollouts, gen_bs):
-                            end = min(start + gen_bs, total_rollouts)
-                            old_chunks.append(
-                                estimate_elbo(
-                                    self.model,
-                                    full_seqs[start:end],
-                                    prompt_len,
-                                    self.mask_token_id,
-                                    seeds=seeds,
-                                    coupled=self.cfg.coupled_sampling,
-                                    shift_logits=self.cfg.shift_logits,
-                                    attention_mask=full_attn[start:end],
-                                    row_offset=start,
-                                    total_batch=total_rollouts,
-                                    block_diffusion=self.cfg.block_diffusion,
-                                    block_length=self.cfg.block_length,
-                                )
-                            )
-                            if self.cfg.beta > 0.0:
-                                ref_chunks.append(
-                                    self._compute_ref_elbo(
-                                        full_seqs[start:end],
-                                        prompt_len,
-                                        seeds=seeds,
-                                        attn_mask=full_attn[start:end],
-                                        row_offset=start,
-                                        total_batch=total_rollouts,
-                                    )
-                                )
-                        old_elbos_per_iter.append(torch.cat(old_chunks, dim=0))
-                        ref_elbos_per_iter.append(
-                            torch.cat(ref_chunks, dim=0) if self.cfg.beta > 0.0 else None
-                        )
-
-                # 5. Policy update iterations (mu steps reusing rollouts)
-                self.model.train()
                 agg_metrics = {"loss": 0.0, "policy_loss": 0.0, "kl": 0.0, "clip_frac": 0.0}
                 grad_norm_val = 0.0
 
-                for itr_idx in range(self.cfg.num_iterations):
-                    seeds = iter_seeds[itr_idx]
-                    old_elbos = old_elbos_per_iter[itr_idx]
-                    ref_elbos = ref_elbos_per_iter[itr_idx]
+                skip_update = float(advantages.abs().max().item()) < 1e-8 and self.cfg.beta == 0.0
+                if not skip_update:
+                    iter_seeds = [
+                        [rng.randint(0, 2**31 - 1) for _ in range(self.cfg.num_mc)]
+                        for _ in range(self.cfg.num_iterations)
+                    ]
 
-                    self.optimizer.zero_grad(set_to_none=True)
-                    for start in range(0, total_rollouts, micro_bs):
-                        end = min(start + micro_bs, total_rollouts)
-                        elbo_theta = estimate_elbo(
-                            self.model,
-                            full_seqs[start:end],
-                            prompt_len,
-                            self.mask_token_id,
-                            seeds=seeds,
-                            coupled=self.cfg.coupled_sampling,
-                            shift_logits=self.cfg.shift_logits,
-                            attention_mask=full_attn[start:end],
-                            row_offset=start,
-                            total_batch=total_rollouts,
-                            block_diffusion=self.cfg.block_diffusion,
-                            block_length=self.cfg.block_length,
-                        )
-                        loss, m = espo_loss(
-                            elbo_theta=elbo_theta,
-                            elbo_old=old_elbos[start:end],
-                            advantages=advantages[start:end],
-                            seq_len=self.cfg.gen_length,
-                            clip_eps=self.cfg.clip_eps,
-                            elbo_ref=ref_elbos[start:end] if ref_elbos is not None else None,
-                            beta=self.cfg.beta,
-                            kl_estimator=self.cfg.kl_estimator,
-                        )
-                        weight = (end - start) / float(total_rollouts)
-                        self.scaler.scale(loss * weight).backward()
-                        for k in agg_metrics:
-                            agg_metrics[k] += m[k] * (weight / float(self.cfg.num_iterations))
+                    # 4. Precompute old-policy (itr >= 1) & reference-policy ELBOs (no grad)
+                    # Note: on itr_idx == 0, theta == theta_old so old_elbo == elbo_theta.detach().
+                    old_elbos_per_iter: list[Optional[torch.Tensor]] = []
+                    ref_elbos_per_iter: list[Optional[torch.Tensor]] = []
+                    need_old_precompute = self.cfg.num_iterations > 1
+                    need_ref_precompute = self.cfg.beta > 0.0
+                    if need_old_precompute or need_ref_precompute:
+                        with torch.no_grad():
+                            for itr_idx, seeds in enumerate(iter_seeds):
+                                old_chunks = []
+                                ref_chunks = []
+                                compute_old = itr_idx > 0
+                                if compute_old or need_ref_precompute:
+                                    for start in range(0, total_rollouts, gen_bs):
+                                        end = min(start + gen_bs, total_rollouts)
+                                        if compute_old:
+                                            old_chunks.append(
+                                                estimate_elbo(
+                                                    self.model,
+                                                    full_seqs[start:end],
+                                                    prompt_len,
+                                                    self.mask_token_id,
+                                                    seeds=seeds,
+                                                    coupled=self.cfg.coupled_sampling,
+                                                    shift_logits=self.cfg.shift_logits,
+                                                    attention_mask=full_attn[start:end],
+                                                    row_offset=start,
+                                                    total_batch=total_rollouts,
+                                                    block_diffusion=self.cfg.block_diffusion,
+                                                    block_length=self.cfg.block_length,
+                                                )
+                                            )
+                                        if need_ref_precompute:
+                                            ref_chunks.append(
+                                                self._compute_ref_elbo(
+                                                    full_seqs[start:end],
+                                                    prompt_len,
+                                                    seeds=seeds,
+                                                    attn_mask=full_attn[start:end],
+                                                    row_offset=start,
+                                                    total_batch=total_rollouts,
+                                                )
+                                            )
+                                old_elbos_per_iter.append(torch.cat(old_chunks, dim=0) if compute_old else None)
+                                ref_elbos_per_iter.append(torch.cat(ref_chunks, dim=0) if need_ref_precompute else None)
+                    else:
+                        old_elbos_per_iter = [None] * self.cfg.num_iterations
+                        ref_elbos_per_iter = [None] * self.cfg.num_iterations
 
-                    self.scaler.unscale_(self.optimizer)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        [p for p in self.model.parameters() if p.requires_grad],
-                        self.cfg.max_grad_norm,
-                    )
-                    grad_norm_val = float(grad_norm)
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
+                    # 5. Policy update iterations (mu steps reusing rollouts)
+                    self.model.train()
+                    for itr_idx in range(self.cfg.num_iterations):
+                        seeds = iter_seeds[itr_idx]
+                        old_elbos = old_elbos_per_iter[itr_idx]
+                        ref_elbos = ref_elbos_per_iter[itr_idx]
+
+                        self.optimizer.zero_grad(set_to_none=True)
+                        for start in range(0, total_rollouts, micro_bs):
+                            end = min(start + micro_bs, total_rollouts)
+                            elbo_theta = estimate_elbo(
+                                self.model,
+                                full_seqs[start:end],
+                                prompt_len,
+                                self.mask_token_id,
+                                seeds=seeds,
+                                coupled=self.cfg.coupled_sampling,
+                                shift_logits=self.cfg.shift_logits,
+                                attention_mask=full_attn[start:end],
+                                row_offset=start,
+                                total_batch=total_rollouts,
+                                block_diffusion=self.cfg.block_diffusion,
+                                block_length=self.cfg.block_length,
+                            )
+                            loss, m = espo_loss(
+                                elbo_theta=elbo_theta,
+                                elbo_old=old_elbos[start:end] if old_elbos is not None else elbo_theta.detach(),
+                                advantages=advantages[start:end],
+                                seq_len=self.cfg.gen_length,
+                                clip_eps=self.cfg.clip_eps,
+                                elbo_ref=ref_elbos[start:end] if ref_elbos is not None else None,
+                                beta=self.cfg.beta,
+                                kl_estimator=self.cfg.kl_estimator,
+                            )
+                            weight = (end - start) / float(total_rollouts)
+                            self.scaler.scale(loss * weight).backward()
+                            for k in agg_metrics:
+                                agg_metrics[k] += m[k] * (weight / float(self.cfg.num_iterations))
+
+                        self.scaler.unscale_(self.optimizer)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            [p for p in self.model.parameters() if p.requires_grad],
+                            self.cfg.max_grad_norm,
+                        )
+                        grad_norm_val = float(grad_norm)
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
 
                 elapsed = time.time() - step_start
                 peak_vram_gb = (

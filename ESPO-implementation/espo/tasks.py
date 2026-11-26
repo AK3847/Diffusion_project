@@ -130,37 +130,30 @@ def extract_answer_tag(text: str) -> Optional[str]:
 
 
 def score_sudoku(completion: str, metadata: dict[str, Any]) -> tuple[float, bool]:
-    """Score 4x4 Sudoku completion with smooth format + cell-accuracy reward."""
+    """Score 4x4 Sudoku completion: requires valid 1-4 grid (0s get 0.0) and weights by given_acc^2."""
     raw = extract_answer_tag(completion)
     if raw is None:
         return 0.0, False
 
     digits = "".join(ch for ch in raw if ch.isdigit())
-    if not digits:
-        return 0.02, False
+    valid_grid = len(digits) == 16 and set(digits).issubset({"1", "2", "3", "4"})
+    if not valid_grid:
+        return 0.0, False
 
     puzzle = metadata["puzzle"]
     solution = metadata["solution"]
-    padded = (digits + "0" * 16)[:16]
-
     given_indices = [i for i, ch in enumerate(puzzle) if ch != "0"]
     empty_indices = [i for i, ch in enumerate(puzzle) if ch == "0"]
     if not empty_indices:
         return 0.0, False
 
     given_acc = (
-        sum(1 for i in given_indices if padded[i] == puzzle[i]) / float(len(given_indices))
+        sum(1 for i in given_indices if digits[i] == puzzle[i]) / float(len(given_indices))
         if given_indices
         else 1.0
     )
-    empty_acc = sum(1 for i in empty_indices if padded[i] == solution[i]) / float(len(empty_indices))
-    valid_grid = len(digits) == 16 and set(digits).issubset({"1", "2", "3", "4"})
-
-    # Gate empty-cell reward on preserving all given clues to prevent 1-shot copying hacks
-    if not valid_grid or given_acc < 1.0:
-        return (0.05 if valid_grid else 0.02) * given_acc, False
-
-    return 0.10 + 0.90 * empty_acc, (digits == solution)
+    empty_acc = sum(1 for i in empty_indices if digits[i] == solution[i]) / float(len(empty_indices))
+    return (given_acc**2) * empty_acc, (digits == solution)
 
 
 # ---------------------------------------------------------------------------
