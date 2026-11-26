@@ -7,7 +7,7 @@ name = "espo-implementation"
 version = "0.1.0"
 description = "Clean minimal PyTorch implementation of ESPO (arXiv:2512.03759)"
 readme = "README.md"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.11"
 dependencies = [
     "transformers>=4.51,<5.0",
     "peft>=0.14",

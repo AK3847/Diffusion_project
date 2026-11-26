@@ -233,6 +233,11 @@ def test_sudoku_generator_and_scorer():
     rew_bad, exact_bad = score_completion("sudoku", "no tags here", s.metadata)
     assert rew_bad == 0.0 and exact_bad is False
 
+    # Copying the 1-shot example solution must be heavily penalized when given clues differ
+    hack_meta = {"puzzle": "1002000423410023", "solution": "1432321423414123"}
+    rew_hack, exact_hack = score_completion("sudoku", "<answer>\n2431312412434312\n</answer>", hack_meta)
+    assert rew_hack < 0.05 and exact_hack is False
+
 
 def test_countdown_generator_and_scorer():
     samples = generate_countdown_samples(5, seed=7)

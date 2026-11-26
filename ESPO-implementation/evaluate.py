@@ -124,7 +124,11 @@ def evaluate_length(
 def main() -> None:
     args = parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    if device == "cuda":
+        major, _ = torch.cuda.get_device_capability(0)
+        dtype = torch.bfloat16 if major >= 8 else torch.float16
+    else:
+        dtype = torch.float32
 
     model, tokenizer, mask_id = load_mdlm(
         model_name=args.model,

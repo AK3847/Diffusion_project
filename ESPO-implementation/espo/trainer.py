@@ -57,6 +57,13 @@ class ESPOTrainer:
             betas=config.betas,
             weight_decay=config.weight_decay,
         )
+        base_dtype = next(model.parameters()).dtype
+        self.use_fp16_scaler = (
+            self.device.type == "cuda"
+            and base_dtype == torch.float16
+            and all(p.dtype == torch.float32 for p in trainable_params)
+        )
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_fp16_scaler)
 
         # If LoRA is enabled, disable_adapter() gives the exact reference model at zero VRAM cost.
         if config.beta > 0.0 and not config.use_lora:
@@ -372,16 +379,18 @@ class ESPOTrainer:
                             kl_estimator=self.cfg.kl_estimator,
                         )
                         weight = (end - start) / float(total_rollouts)
-                        (loss * weight).backward()
+                        self.scaler.scale(loss * weight).backward()
                         for k in agg_metrics:
                             agg_metrics[k] += m[k] * (weight / float(self.cfg.num_iterations))
 
+                    self.scaler.unscale_(self.optimizer)
                     grad_norm = torch.nn.utils.clip_grad_norm_(
                         [p for p in self.model.parameters() if p.requires_grad],
                         self.cfg.max_grad_norm,
                     )
                     grad_norm_val = float(grad_norm)
-                    self.optimizer.step()
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
 
                 elapsed = time.time() - step_start
                 peak_vram_gb = (

@@ -143,16 +143,24 @@ def score_sudoku(completion: str, metadata: dict[str, Any]) -> tuple[float, bool
     solution = metadata["solution"]
     padded = (digits + "0" * 16)[:16]
 
+    given_indices = [i for i, ch in enumerate(puzzle) if ch != "0"]
     empty_indices = [i for i, ch in enumerate(puzzle) if ch == "0"]
     if not empty_indices:
         return 0.0, False
 
-    correct = sum(1 for i in empty_indices if padded[i] == solution[i])
-    frac = correct / float(len(empty_indices))
+    given_acc = (
+        sum(1 for i in given_indices if padded[i] == puzzle[i]) / float(len(given_indices))
+        if given_indices
+        else 1.0
+    )
+    empty_acc = sum(1 for i in empty_indices if padded[i] == solution[i]) / float(len(empty_indices))
     valid_grid = len(digits) == 16 and set(digits).issubset({"1", "2", "3", "4"})
-    reward = (0.05 + 0.95 * frac) if valid_grid else (0.02 + 0.5 * frac)
-    exact = digits == solution
-    return reward, exact
+
+    # Gate empty-cell reward on preserving all given clues to prevent 1-shot copying hacks
+    if not valid_grid or given_acc < 1.0:
+        return (0.05 if valid_grid else 0.02) * given_acc, False
+
+    return 0.10 + 0.90 * empty_acc, (digits == solution)
 
 
 # ---------------------------------------------------------------------------
