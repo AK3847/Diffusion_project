@@ -169,7 +169,7 @@ The eval script uses $\text{gen\_length}/2$ diffusion steps and batch size 1 by 
 \[
 2N \times (64\cdot478 + 128\cdot606 + 256\cdot862) \times 500 \approx 2.6\times10^{18}\ \text{FLOP per checkpoint}.
 \]
-With batch size 1, expect $\sim$20--30\% efficiency: about \textbf{8--12\,h on an A100}, 3--4\,h on an H100. You need at least two evaluations (the base model and the trained model). A larger batch size will help.
+With batch size 1, expect $\sim$20--30\% efficiency: about \textbf{8--12\,h on an A100}, 3--4\,h on an H100. You need at least two evaluations (the base model and the trained model). A larger batch size will help. Prophet's early commit (Section~\ref{sec:prophet}) could roughly halve this, but use it only for intermediate checkpoints.
 
 \section{Why RL for dLLMs is so much slower than for AR models}\label{sec:slow}
 
@@ -306,8 +306,8 @@ Block-diffusion, exact cache + threshold (v2) & $\approx4$--$5u$ & $\approx165u$
 \subsubsection*{RL-specific caveats}
 \begin{itemize}
   \item \textbf{Approximate cache means the rollouts come from a different sampler than the one being scored.} Rollouts would come from ``LLaDA + approximate cache + threshold'', while ESPO's ratios score them under exact LLaDA. ESPO already ignores the gap between its sampler and its ELBO (note~02); this widens it.
-  \item \textbf{Fast-dLLM's guarantees and accuracy numbers are for greedy decoding.} ESPO samples rollouts at temperature 0.9. With sampling, a confidence threshold also changes \emph{which} sampled tokens get committed early, so the rollout distribution shifts in ways nobody has measured.
-  \item \textbf{How to check cheaply:} on a few hundred Sudoku/Countdown training prompts at temperature 0.9 and batch size 6, compare base LLaDA with and without Fast-dLLM on (a) mean reward, (b) diversity within each group of 6 (the reward standard deviation), and (c) the ELBO of the generated answers. If these match, use it for rollouts; if not, report it as an ablation.
+  \item \textbf{Fast-dLLM's guarantees and accuracy numbers are for greedy decoding.} ESPO samples rollouts at temperature 1.0 (\code{generation\_temperature} in \code{recipes/train.yaml}). With sampling, a confidence threshold also changes \emph{which} sampled tokens get committed early, so the rollout distribution shifts in ways nobody has measured.
+  \item \textbf{How to check cheaply:} on a few hundred Sudoku/Countdown training prompts at temperature 1.0 and batch size 6, compare base LLaDA with and without Fast-dLLM on (a) mean reward, (b) diversity within each group of 6 (the reward standard deviation), and (c) the ELBO of the generated answers. If these match, use it for rollouts; if not, report it as an ablation.
 \end{itemize}
 
 \subsubsection*{Could LLaDA itself be made block-causal, for an exact cache? (feasibility)}
@@ -353,7 +353,8 @@ Batch more sequences per generation call; vectorize the per-row \code{topk}; \co
 Stop early once a whole block decodes to EOS & up to $\sim$2$\times$ on short answers & \textbf{Exact} in effect (padding is all EOS), assuming the model doesn't write content after EOS blocks. Check that. \\
 Fewer diffusion steps (128$\to$64, i.e.\ 4 tokens/step) & $-22\%$ & \textbf{Approx.} Lower sample quality; also changes what the policy is. \\
 Fast-dLLM v1 on LLaDA: approximate PrefixCache/DualCache (block 32) & generation $\approx128u\to12$--$25u$; $\sim$4--5$\times$ throughput at batch $\ge$8 (their App.~C.5) & \textbf{Approx.}, training-free, and fits ESPO's 32-token blocks. Within 1--2 points on greedy benchmarks; adds a sampler mismatch in RL. Measure it first (see caveats). \\
-Confidence-threshold parallel decoding ($\tau=0.9$) instead of a fixed 2 tokens/step & 128$\to\approx$80 steps; 2.5--3.3$\times$ throughput at batch size 1 & \textbf{Approx.} More accurate than fixed-2/step on greedy GSM8K, but the gain shrinks in batches and is untested with sampling at temperature 0.9. \\
+Confidence-threshold parallel decoding ($\tau=0.9$) instead of a fixed 2 tokens/step & 128$\to\approx$80 steps; 2.5--3.3$\times$ throughput at batch size 1 & \textbf{Approx.} More accurate than fixed-2/step on greedy GSM8K, but the gain shrinks in batches and is untested with sampling at temperature 1.0. \\
+Prophet early commit (Section~\ref{sec:prophet}) & 1.63$\times$ on generation at best ($128u\to\approx79u$); $\approx$1\% after Fast-dLLM & \textbf{Approx.} Overlaps with threshold decoding. In RL it fills unfinished reasoning that then gets reinforced. Better suited to evaluation. \\
 Switch to a block-diffusion model with an exact block cache (Fast-dLLM v2, or block-causal LLaDA) & generation $\approx4$--$5u$ & \textbf{Different experiment.} Exact cache and no sampler mismatch, but not a replication; needs a block-wise ELBO, which costs $\sim$1.44$\times$ per pass. \\
 Shorter generation length (256$\to$128) for Sudoku & $\sim$1.5$\times$ overall & \textbf{Approx.} Table 1's best Sudoku score is at 128. \\
 \midrule
@@ -558,6 +559,88 @@ ESPO as published & 288$u$ & 1.0$\times$ & --- & baseline \\
 These are FLOP estimates. The realized wall-clock gain also depends on GPU utilization, which L4 improves and these numbers do not include. Separately, $\mu$ trades against the shared-mask savings: once old and reference ELBOs are computed once per batch (L2), a larger $\mu$ amortizes them \emph{and} generation over more updates.
 
 \paragraph{Suggested order.} (1) L1 + L4 + \code{lora\_dropout: 0}: exact, so just do them. (2) L2: the most compute per unit of risk; ablate on Countdown. (3) L5 go/no-go eval: it is cheap, and if it passes it is the single biggest saving. (4) L3a and L7. (5) L6 last, because the paper already shows its cost in steps on Sudoku. Every approximate step should be reported as an ablation against plain ESPO at an equal compute budget. That comparison is the ``same reward, less compute'' result.
+
+\section{Early-commit decoding: Prophet}\label{sec:prophet}
+
+Li, Zhou, Muhtar et al., ``Diffusion Language Models Know the Answer Before Decoding'', arXiv:2508.19982 (ICLR 2026), \code{papers/2508.19982v5.pdf}. Code: \url{https://github.com/pixeli99/Prophet}. It is training-free and tested on LLaDA-8B-Instruct and Dream-7B-Instruct.
+
+\subsection*{What it claims and how it works}
+
+\paragraph{Observation: early answer convergence.} At each decoding step, they check whether the top-1 prediction at the answer positions already equals the final answer, even though those positions are still masked. They report the step at which this first happens. LLaDA-8B on GSM8K, counting only samples whose final answer is correct (their Fig.~1):
+\begin{center}
+\small
+\begin{tabular}{llrr}
+\toprule
+Remasking & Answer location & correct by 25\% of steps & by 50\% \\
+\midrule
+low-confidence, semi-AR (block 32) & free (model decides) & 7.9\% & 24.2\% \\
+low-confidence, semi-AR (block 32) & fixed by suffix prompt & 59.7\% & 75.8\% \\
+random, one block & free & 88.5\% & 97.2\% \\
+random, one block & fixed by suffix prompt & 94.6\% & 97.3\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+The ``suffix prompt'' pre-fills the canvas with \code{The answer is} followed by a few masks at a fixed place near the end, so the answer's position is known before decoding starts (their App.~C.1).
+
+\paragraph{Method.} At each step, for every position $i$ in a pre-defined answer region $\mathcal A$, compute the gap between the two largest \emph{raw logits}, $g_{t,i}=L^{(1)}_{t,i}-L^{(2)}_{t,i}$, and average it over $\mathcal A$. If $\bar g_t\ge\tau(p)$, where $p$ is the fraction of steps done, then fill \emph{every} still-masked position with the argmax of the current logits and stop. That includes the answer, the unfinished reasoning, and any later blocks that were never visited. The threshold is staged: $\tau=7.5/5.0/2.5$ for $p<\tfrac13$, $<\tfrac23$, $\ge\tfrac23$ (GSM8K and GPQA use $8.0/5.0/3.5$; code tasks use $7.5/5.0/4.5$). A linear schedule does about as well (their Table~7). The extra cost is a top-2 over the vocabulary at $|\mathcal A|$ positions per step, which is negligible.
+
+\paragraph{Results on LLaDA-8B} (greedy decoding, steps = generation length; their Tables~1, 2 and 6). ``Speedup'' means fewer decoding steps; they don't report wall-clock time.
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Task & Config $(L,T,B)$ & Full-step acc. & Prophet acc. & Speedup \\
+\midrule
+GSM8K & 256, 256, 32 & 77.1 & 77.9 & 1.63$\times$ \\
+HumanEval & 512, 512, 32 & 30.5 & 30.5 & 1.20$\times$ \\
+Sudoku & 24, 24, 24 & 35.0 & 38.0 & 2.46$\times$ \\
+Countdown & 32, 32, 32 & 15.3 & 15.3 & 2.67$\times$ \\
+\midrule
+GSM8K, Fast-dLLM alone & & 76.6 & & 6.82$\times$ \\
+GSM8K, Fast-dLLM + Prophet & & & 77.3 & 7.66$\times$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection*{Reading it critically}
+\begin{itemize}
+  \item \textbf{Their Sudoku and Countdown runs are not ESPO's setting.} They use $L=24$ and $L=32$, 8-shot, with one step per token. That leaves room for an answer and hardly any reasoning. ESPO's Sudoku run writes up to 256 tokens with a \code{<reasoning>} block, in 128 steps and blocks of 32. The closest analogue in the paper is GSM8K at $L=256$, block 32: \textbf{1.63$\times$}, not 2.5$\times$.
+  \item \textbf{The headline numbers (97\%, 99\%) are for random remasking.} LLaDA's and ESPO's sampler is low-confidence semi-AR. There, with the answer location left free, only 24\% of the \emph{correct} samples have converged by halfway (first table above). The large gains need a fixed answer location.
+  \item \textbf{The answer region must be known in advance.} ESPO's model writes \code{<answer>} wherever it chooses, and in semi-AR decoding that block is only reached late. Without a suffix template, Prophet can only save the steps \emph{after} the answer block, and those are mostly EOS padding.
+  \item \textbf{Part of the gain is a fix for large blocks, not early stopping.} At block length 128 on GSM8K, Prophet scores 52.2 against 33.1 (their Table~4). Stopping early avoids the late steps in which big blocks corrupt answers that were already right.
+  \item \textbf{The safety argument was measured on the base model.} Wrong answers keep changing until the last $\sim$20\% of steps (their Fig.~5), so they rarely trigger a commit. RL fine-tuning sharpens the output distribution, so an RL-trained policy may be confidently wrong more often. This needs checking on an ESPO checkpoint before trusting Prophet there.
+\end{itemize}
+
+\subsection*{Use 1: cheaper evaluation (worth doing, with a check)}
+
+ESPO's evaluation is the regime Prophet was validated in: greedy decoding (\code{temperature=0.0}), low-confidence remasking, $\text{steps}=\text{gen\_length}/2$, batch size 1 (\code{eval/eval.py}, \code{eval/run\_eval.sh}). Batch size 1 also means every puzzle can stop on its own schedule.
+\begin{itemize}
+  \item \textbf{Answer region.} For Sudoku, the 16 digits after \code{<answer>}. For Countdown, the expression between \code{<answer>} and \code{</answer>}, which has variable length. Because the location isn't fixed, monitor the region once \code{<answer>} has been decoded. Don't add a suffix template: it changes the prompt, so the numbers would no longer be a replication.
+  \item \textbf{Where the saving comes from.} Generation length 512 accounts for $\approx$67\% of evaluation FLOPs ($256\cdot862$ out of $64\cdot478+128\cdot606+256\cdot862$, Section~5). If Sudoku answers end around token 150 (check the logged \code{completion\_length}), about 70\% of the steps at length 512 come after the answer. Evaluation would then take roughly half as long. Most of that saving is ``stop once only EOS padding is left''. Prophet's confidence gate makes that rule safe.
+  \item \textbf{Check before relying on it.} On $\sim$100 puzzles, compare the answers with and without Prophet. Report Table~1 numbers with full decoding: Prophet moved LLaDA's Sudoku accuracy by 3 points in their own table, so it changes the number. Use it to track intermediate checkpoints.
+\end{itemize}
+
+\subsection*{Use 2: cheaper RL rollouts (not for the replication)}
+
+\paragraph{FLOP effect.} Generation is $128u$ of $288u$. Taking GSM8K's 1.63$\times$ as the best case gives $128u\to\approx79u$ and a total of $288u\to\approx239u$ (\textbf{1.2$\times$}). That is about the same as threshold decoding alone (Section~\ref{sec:fastdllm}). On top of Fast-dLLM~v1, their own numbers ($6.82\times\to7.66\times$) give only 1.12$\times$ more on generation: $15u\to\approx13u$, so the total goes from $175u$ to $173u$ ($\approx$1\%). After the full stack in Section~\ref{sec:likelihood} it is $49u\to47u$ ($\approx$3\%). Prophet and confidence-threshold decoding use the same signal, so their savings mostly overlap.
+
+\paragraph{Why the RL saving would be smaller, and the risks.}
+\begin{enumerate}
+  \item \textbf{Sampling instead of greedy decoding.} ESPO samples rollouts with Gumbel noise at \code{generation\_temperature: 1.0} (\code{recipes/train.yaml}; the Sudoku script doesn't override it). Prophet fills the remaining positions with the argmax, which reduces diversity within each group of 6. That lowers the reward standard deviation and creates more groups with zero advantage. Filling from the Gumbel-perturbed logits keeps the result a sample, but every remaining token is then drawn independently from one forward pass.
+  \item \textbf{It reinforces unfinished reasoning.} The commit writes the half-finished reasoning in a single pass. Their Table~5 shows masks still in the reasoning at the 50\% point, and App.~B.2 concedes it ``might retain some noise''. ESPO's ELBO scores the \emph{whole} completion, so a rollout with positive advantage raises the likelihood of that half-written reasoning too. Over thousands of steps, the policy could learn to state the answer first and treat the reasoning as filler. The Sudoku reward reads only the \code{<answer>} tags (\code{espo/rewards.py:328--384}), so reward curves would not show this.
+  \item \textbf{The least saving falls where the compute hurts most.} During the Sudoku plateau (reward $\approx$0.2 for $\sim$2.5k steps), most rollouts are wrong, and wrong answers don't converge early. The savings only appear once the policy is already good.
+  \item \textbf{Batching.} A batch keeps stepping until its slowest row commits. The groups that matter for GRPO are mixed groups, and they contain wrong rows that run all 128 steps. LLaDA has no KV cache, so finished rows can simply be dropped from the batch, or replaced with new prompts (continuous batching is trivial without a cache). That is worth doing even without Prophet.
+  \item \textbf{Sampler mismatch.} As with Fast-dLLM, the rollouts come from a different sampler than the exact LLaDA that the ELBO ratios score.
+\end{enumerate}
+
+\paragraph{A safe subset.} Commit early only the positions \emph{after} \code{</answer>}: once \code{</answer>} is decoded and the gap over the tail is high, fill the tail with EOS and stop. This is the ``stop early once a whole block decodes to EOS'' row of the Solutions table, with Prophet's gate as the safety check. It captures the length-related saving without touching the reasoning.
+
+\subsection*{Cheap analyses for the report}
+Both are evaluation only and cost about one evaluation run each. They use the base model and the released \code{GSAI-ML/ESPO-Sudoku} adapter (Section~\ref{sec:cheaper}).
+\begin{itemize}
+  \item \textbf{Does RL make answers converge earlier?} Reproduce their Fig.~1 histogram (step at which the answer first matches the final answer) for base LLaDA and for the ESPO adapter on Sudoku and Countdown. A leftward shift would show that ESPO training also makes inference cheaper.
+  \item \textbf{Does the safety property survive RL?} Reproduce their Fig.~5 (last step at which the answer changes, for incorrect answers) on the ESPO adapter. If wrong answers now settle early, Prophet is unsafe on RL-tuned dLLMs. Either way, it is a finding the paper doesn't cover.
+\end{itemize}
 
 \section{Ways to bring this within 1--2 GPUs}\label{sec:cheaper}
 

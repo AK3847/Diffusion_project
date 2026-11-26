@@ -47,13 +47,13 @@
 
 \title{\textbf{Diffusion LLMs, Why RL Is Hard for Them,\\ and What ESPO Does}\\[4pt]\large Lecture notes for someone who knows RL and autoregressive models}
 \author{Project notes --- ESPO replication}
-\date{24 November 2026}
+\date{24 November 2026 (Part I expanded 25 November 2026)}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-\noindent These notes build up, from scratch, everything needed to understand the ESPO paper (Ou et al., \emph{Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective}, arXiv:2512.03759). Part~I explains how masked diffusion language models (dLLMs) such as LLaDA generate text and how they are trained. Part~II explains why their likelihood is hard to compute and why the ELBO stands in for it. That is the key concept everything else hangs on, and I give an ``any-order autoregressive'' reading of it that makes it intuitive. Part~III recalls why PPO and GRPO are built around token-level ratios in AR models, and why that structure breaks for dLLMs. Part~IV presents ESPO and explains each design choice: the sequence-level ratio, length normalization, and the $k_2$ KL estimator. Part~V maps everything to the code.
+\noindent These notes build up, from scratch, everything needed to understand the ESPO paper (Ou et al., \emph{Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective}, arXiv:2512.03759). Part~I explains in detail how masked diffusion language models (dLLMs) such as LLaDA work: the forward and reverse processes, why the network needs no time input, a derivation of the training loss, the LLaDA network, and the sampler that produces ESPO's rollouts, including how it differs from the model's own distribution. Part~II explains why their likelihood is hard to compute and why the ELBO stands in for it. That is the key concept everything else hangs on, and I give an ``any-order autoregressive'' reading of it that makes it intuitive. Part~III recalls why PPO and GRPO are built around token-level ratios in AR models, and why that structure breaks for dLLMs. Part~IV presents ESPO and explains each design choice: the sequence-level ratio, length normalization, and the $k_2$ KL estimator. Part~V maps everything to the code.
 \end{abstract}
 
 \tableofcontents
@@ -63,7 +63,18 @@
 \part{How diffusion LLMs work}
 %======================================================================
 
-\section{From autoregressive to ``fill in the blanks''}
+This part is deliberately long. ESPO's design choices only make sense once you know exactly what the network computes, what its training loss means, and how the sampler that produces the RL rollouts differs from the model's own distribution. The plan:
+\begin{enumerate}
+  \item the big picture: ``fill in the blanks'' instead of left to right (Section~\ref{sec:ar-vs-mdm});
+  \item where masked diffusion comes from (Section~\ref{sec:history});
+  \item the forward process, which hides tokens (Section~\ref{sec:forward});
+  \item the exact reverse process, and the surprising fact that the network only has to predict hidden tokens from visible ones, with no notion of time (Section~\ref{sec:reverse});
+  \item deriving the training loss (the ELBO) from that reverse process, with a worked example (Section~\ref{sec:training});
+  \item the network itself, LLaDA-8B (Section~\ref{sec:network});
+  \item generation in detail: parallel decoding, remasking rules, blocks, temperature, and what distribution the sampler really draws from (Section~\ref{sec:sampling}).
+\end{enumerate}
+
+\section{From autoregressive to ``fill in the blanks''}\label{sec:ar-vs-mdm}
 
 You know autoregressive (AR) models: given a prompt $x$, they write the answer $y=(y^1,\dots,y^L)$ one token at a time, left to right, and the probability of the whole answer factorizes exactly as
 \begin{equation}
@@ -76,7 +87,7 @@ A \textbf{masked diffusion language model} (LLaDA, Dream, \dots) does something 
 \[
 p_\theta\!\left(y^i \mid y_t, x\right)\qquad\text{for every } i \text{ with } y_t^i=\M .
 \]
-It is called the \emph{mask predictor}. In LLaDA it does not even receive the time $t$ as input, because the number of masks already tells it how far along it is.
+It is called the \emph{mask predictor}. In LLaDA it does not even receive the time $t$ as input; Section~\ref{sec:reverse} shows why it doesn't need to.
 
 \begin{figure}[h]
 \centering
@@ -107,15 +118,55 @@ It is called the \emph{mask predictor}. In LLaDA it does not even receive the ti
 An AR model is a writer who can never look ahead and never go back. A masked diffusion model is someone solving a crossword. They fill the clues they are most sure of first, and every filled square constrains the others. That is why the ESPO paper sees its biggest gains on \emph{Sudoku} and \emph{Countdown}: puzzles with global constraints, where the crossword strategy is natural.
 \end{intuition}
 
-\section{The forward (noising) process: masking}
+\paragraph{What you gain and what you pay.} Before the details, the trade-off in one table. Every row is explained later in this part.
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.4cm}LL}
+\toprule
+ & Gain & Cost \\
+\midrule
+Bidirectional attention & every prediction sees context on both sides; no ``reversal curse'' & no KV cache: every step recomputes the whole sequence \\
+Several tokens per step & fewer steps than tokens ($K<L$) & tokens committed together are drawn independently, so quality drops as $L/K$ grows (Section~\ref{sec:parallel}) \\
+Any order & can commit easy tokens first (crossword strategy) & the order the sampler picks is not the order the likelihood bound assumes (Section~\ref{sec:what-sampler}) \\
+Fixed canvas of $L$ slots & the model can plan the whole answer at once & the length must be chosen in advance; short answers pay for EOS padding \\
+Likelihood & a tractable lower bound (the ELBO) & no exact $\log\pi(y\mid x)$, which is the whole difficulty for RL (Part~II) \\
+\bottomrule
+\end{tabularx}
+\end{center}
 
-``Diffusion'' refers to a pair of processes. The \emph{forward} process destroys data; the model learns the \emph{reverse}. For text the destruction is simply masking. Pick a noise level $t\in[0,1]$ and replace each token of the clean answer \emph{independently} by \M{} with probability $t$ (the prompt $x$ is never masked):
+%----------------------------------------------------------------------
+\section{Where masked diffusion comes from}\label{sec:history}
+
+You do not need the history to use LLaDA, but it explains the vocabulary (``diffusion'', ``remasking'', ``time $t$'') that otherwise looks odd for a model that just fills blanks.
+
+\paragraph{Continuous diffusion.} Image diffusion models (DDPM) corrupt data by adding Gaussian noise step by step, and train a network to undo one step at a time. Generation starts from pure noise and applies the learned denoiser many times. The training objective is an ELBO: a sum, over steps, of how well the model's reverse step matches the true reverse step.
+
+\paragraph{Text is discrete.} You can't add a little Gaussian noise to the token ``cat''. Early attempts diffused continuous word embeddings and rounded back to tokens, which worked poorly. \textbf{D3PM} (Austin et al., 2021) instead defined the noise directly on tokens: at each step a token's one-hot vector is multiplied by a transition matrix $Q_t$, i.e.\ each token is randomly replaced. Two choices of $Q_t$ were studied:
+\begin{itemize}
+  \item \textbf{uniform}: a token is replaced by a uniformly random vocabulary token;
+  \item \textbf{absorbing}: a token is replaced by a special \M{} token, and \M{} never turns back into anything.
+\end{itemize}
+The absorbing version worked best for text. That is ``masked diffusion''.
+
+\paragraph{Simplifications.} A series of papers (SEDD, Lou et al.\ 2023; MDLM, Sahoo et al.\ 2024; MD4, Shi et al.\ 2024; RADD, Ou et al.\ 2024) moved to continuous time and showed two simplifications that make the model practical:
+\begin{enumerate}
+  \item the ELBO collapses to a \emph{weighted masked-language-model cross-entropy} (Section~\ref{sec:training});
+  \item the optimal network needs \emph{no time input}: it only has to predict hidden tokens from visible ones (Section~\ref{sec:reverse}).
+\end{enumerate}
+\textbf{LLaDA} (Nie et al., 2025) scaled this recipe to 8B parameters, trained from scratch, with performance comparable to LLaMA-3-8B. \textbf{Dream-7B} (Ye et al., 2025) instead starts from the AR model Qwen2.5-7B and converts it.
+
+\paragraph{The relation to BERT.} BERT also predicts masked tokens with a bidirectional Transformer, but it always masks about 15\% of tokens. A masked diffusion model masks a \emph{random fraction} $t\sim\mathcal U[0,1]$, from almost nothing to everything, and weights the loss by $1/t$. Those two changes turn a representation learner into a \emph{generative} model with a proper likelihood bound: it has learned to fill a completely empty canvas, so it can generate from scratch.
+
+%----------------------------------------------------------------------
+\section{The forward (noising) process: masking}\label{sec:forward}
+
+The \emph{forward} process destroys data; the model learns the \emph{reverse}. For text the destruction is simply masking. Pick a noise level $t\in[0,1]$ and replace each answer token \emph{independently} by \M{} with probability $t$. The prompt $x$ is never masked:
 \begin{equation}
 q_t(y_t\mid y,x)=\prod_{i=1}^{L}q_t(y_t^i\mid y^i),\qquad
 q_t(y_t^i\mid y^i)=\begin{cases}1-t,& y_t^i=y^i\ \text{(kept)}\\ t,& y_t^i=\M\ \text{(masked)}\end{cases}
 \label{eq:forward}
 \end{equation}
-At $t=0$ nothing is masked; at $t=1$ everything is. Note that we can jump straight to any $t$ in one shot. There is no need to simulate a chain, which is what makes training cheap.
+At $t=0$ nothing is masked; at $t=1$ everything is.
 
 \begin{figure}[h]
 \centering
@@ -135,43 +186,270 @@ At $t=0$ nothing is masked; at $t=1$ everything is. Note that we can jump straig
 \label{fig:forward}
 \end{figure}
 
-\section{Training: a weighted ``BERT loss''}
+\paragraph{The general form.} Papers often write the forward process with a \emph{schedule} $\alpha_t$, the probability that a token is still visible at time $t$, decreasing from $\alpha_0=1$ to $\alpha_1=0$. LLaDA uses the linear schedule $\alpha_t=1-t$, which gives Eq.~\eqref{eq:forward}. I use the linear schedule throughout; other schedules change only a weight in the loss (Section~\ref{sec:training}).
 
-Training is almost embarrassingly simple:
+\paragraph{Four properties worth knowing.}
+\begin{enumerate}
+  \item \textbf{Positions are independent.} Each token is masked by its own coin flip, regardless of its value or its neighbours. This is what makes the reverse process simple.
+  \item \textbf{You can jump to any $t$ in one shot.} No chain needs to be simulated, which is why training is cheap: one forward pass of the network per training example.
+  \item \textbf{Masking is absorbing.} Going from time $s$ to a later time $t>s$, a visible token is masked with probability $1-\frac{1-t}{1-s}=\frac{t-s}{1-s}$, and a masked token stays masked. Noise only ever increases.
+  \item \textbf{The number of masks is random.} At level $t$, the count $l$ of masked tokens is $\mathrm{Binomial}(L,t)$, and given $l$, \emph{which} positions are masked is a uniformly random subset of size $l$. The ``discrete'' ELBO below uses this split.
+\end{enumerate}
+
+%----------------------------------------------------------------------
+\section{The reverse process: what the network has to learn}\label{sec:reverse}
+
+To generate, we run time backwards: from $t=1$ (all masked) to $t=0$ (clean), in small steps $t\to s$ with $s<t$. The key question is what one reverse step should look like.
+
+\subsection*{The exact reverse step, if we knew the answer}
+Suppose for a moment we know the clean answer $y$. Bayes' rule gives the distribution of $y_s$ given $y_t$, position by position:
+\begin{itemize}
+  \item If $y_t^i$ is \emph{visible}, it stays: $y_s^i=y_t^i$. (Masking is absorbing, so a token visible at the noisier time $t$ was visible at $s$ too.)
+  \item If $y_t^i=\M$, then
+  \[
+  \Pr(y_s^i=\M\mid y_t^i=\M)=\frac{\Pr(\M\text{ at }s)\,\Pr(\M\text{ at }t\mid\M\text{ at }s)}{\Pr(\M\text{ at }t)}=\frac{s\cdot1}{t}=\frac st,
+  \]
+  and otherwise, with probability $\frac{t-s}{t}$, it is revealed as its true value $y^i$.
+\end{itemize}
+In words: \emph{every masked position independently flips a coin with probability $(t-s)/t$; if it comes up heads, the position is revealed and shows its true token}.
+
+\subsection*{The learned reverse step}
+At generation time we do not know $y$. So the model replaces ``its true token $y^i$'' by a prediction:
+\begin{equation}
+p_\theta(y_s^i\mid y_t,x)=\begin{cases}
+1 & \text{if } y_t^i\neq\M \text{ and } y_s^i=y_t^i,\\[2pt]
+\frac st & \text{if } y_t^i=\M \text{ and } y_s^i=\M,\\[2pt]
+\frac{t-s}{t}\;p_\theta(y^i=y_s^i\mid y_t,x) & \text{if } y_t^i=\M \text{ and } y_s^i\neq\M.
+\end{cases}
+\label{eq:reverse}
+\end{equation}
+The \emph{only} learned object is $p_\theta(y^i\mid y_t,x)$: a distribution over the vocabulary for each masked position, given the partially masked sequence. That is the mask predictor. Everything else in Eq.~\eqref{eq:reverse} is fixed arithmetic.
+
+\subsection*{Three consequences}
+
+\paragraph{1. Committed tokens never change.} In the pure process, a revealed token is final; nothing ever re-masks it. Continuous diffusion refines every pixel at every step, but masked diffusion has no built-in error correction. A wrong token committed early stays, and everything after it is conditioned on it. (Variants such as ReMDM allow re-masking; LLaDA and ESPO do not.)
+
+This is a common point of confusion with the word ``remasking'' used by LLaDA's sampler (Section~\ref{sec:remasking}). There, the network predicts a token for every masked slot and then ``remasks'' the ones it does not commit. Those predictions were never committed, so this is consistent with the pure process. Prophet's heatmaps of ``top-1 changes'' (note 01, Section 8) are likewise about predictions at still-masked slots, not about committed tokens changing.
+
+\paragraph{2. The network does not need to know $t$.} What is the \emph{best possible} mask predictor? It is the true conditional distribution of a hidden token given what is visible:
+\[
+p^\star(y^i=v\mid y_t,x)=q_{\text{data}}\big(y^i=v\;\big|\;\text{the visible tokens of }y_t,\ x\big).
+\]
+The noise level $t$ does not appear. The reason is property~1 of the forward process: the coins that decide \emph{which} tokens are hidden do not look at the tokens' values. So once you know which tokens are visible and what they are, knowing $t$ tells you nothing more about the hidden ones. (This is the main result of RADD, Ou et al.\ 2024: ``your absorbing discrete diffusion secretly models the conditional distributions of clean data''.) Hence LLaDA has no time embedding at all. The input is just a token sequence, some of which are \M.
+
+\paragraph{3. Within one step, revealed tokens are chosen independently.} Eq.~\eqref{eq:reverse} is a product over positions. If two positions are revealed in the same step, each draws from its own marginal $p_\theta(y^i\mid y_t,x)$; neither sees the other's choice. When the step is small, two reveals at once are rare and this does not matter. When we take big steps to save compute, it does (Section~\ref{sec:parallel}).
+
+\begin{intuition}
+The whole ``diffusion'' machinery reduces to one learned function: \emph{look at a sentence with holes, and for each hole, say what word probably goes there}. Time, schedules and coin flips only decide \emph{how many} holes to fill per step, and that part can be changed freely at inference time without retraining.
+\end{intuition}
+
+%----------------------------------------------------------------------
+\section{Training: deriving the ELBO}\label{sec:training}
+
+\subsection*{From the diffusion bound to a weighted cross-entropy}
+The standard diffusion ELBO says: $\log\pi_\theta(y\mid x)$ is at least minus the sum, over all reverse steps, of the KL divergence between the \emph{true} reverse step (with $y$ known) and the \emph{model's} reverse step. Let's compute one of those KLs for a step $t\to s$ and one masked position $i$. Both distributions put mass $s/t$ on ``stay masked''. The true step puts the remaining $(t-s)/t$ on the single token $y^i$; the model spreads it as $(t-s)/t\cdot p_\theta(\cdot\mid y_t,x)$. So
+\[
+\mathrm{KL}=\frac st\log\frac{s/t}{s/t}+\frac{t-s}{t}\log\frac{(t-s)/t}{\tfrac{t-s}{t}\,p_\theta(y^i\mid y_t,x)}=-\frac{t-s}{t}\,\log p_\theta(y^i\mid y_t,x).
+\]
+Visible positions contribute nothing (both distributions keep them). Summing over masked positions, averaging over $y_t\sim q_t$, and letting the steps shrink ($s=t-\mathrm dt$) turns the sum over steps into an integral, and the step weight $(t-s)/t$ into $\mathrm dt/t$:
+\begin{equation}
+\boxed{\;\elbo_\theta(y\mid x)\;=\;\E_{t\sim\mathcal{U}[0,1]}\;\E_{y_t\sim q_t}\!\left[\frac1t\sum_{i=1}^{L}\mathbf 1[y_t^i=\M]\,\log p_\theta(y^i\mid y_t,x)\right]\;\le\;\log\pi_\theta(y\mid x).\;}
+\label{eq:elbo}
+\end{equation}
+(With a general schedule the weight $1/t$ becomes $-\alpha_t'/(1-\alpha_t)$; for $\alpha_t=1-t$ that is $1/t$.) Its negative is LLaDA's pre-training and SFT loss. Training is almost embarrassingly simple:
 \begin{enumerate}
   \item take a clean pair $(x,y)$, sample $t\sim\mathcal{U}[0,1]$, and mask $y$ to get $y_t$;
   \item run \emph{one} forward pass of the mask predictor;
   \item compute the cross-entropy \emph{only on masked positions}, weighted by $1/t$.
 \end{enumerate}
-The quantity being maximized is
+
+\paragraph{Why the $1/t$?} At level $t$ about $tL$ tokens are masked, so the sum has $\approx tL$ terms. Dividing by $t$ makes every noise level contribute on the same scale (``average per masked token, times $L$''). Without it, heavily masked samples would dominate. The derivation above shows it is not a heuristic: it comes straight from the step weight $(t-s)/t$.
+
+\subsection*{The discrete version used in practice}
+Instead of a continuous $t$, sample the \emph{number} of masked tokens $l\in\{1,\dots,L\}$ uniformly, and mask exactly $l$ positions chosen at random:
 \begin{equation}
-\boxed{\;\elbo_\theta(y\mid x)\;=\;\E_{t\sim\mathcal{U}[0,1]}\;\E_{y_t\sim q_t}\!\left[\frac1t\sum_{i=1}^{L}\mathbf 1[y_t^i=\M]\,\log p_\theta(y^i\mid y_t,x)\right]\;\le\;\log\pi_\theta(y\mid x).\;}
-\label{eq:elbo}
+\elbo'_\theta(y\mid x)=\E_{l\sim\mathcal{U}\{1..L\}}\;\E_{y_l}\!\left[\frac{L}{l}\sum_{i=1}^{L}\mathbf 1[y_l^i=\M]\,\log p_\theta(y^i\mid y_l,x)\right].
+\label{eq:elbo-discrete}
 \end{equation}
-This is the \textbf{ELBO} (evidence lower bound). Its negative is the pre-training/SFT loss of LLaDA. Two remarks:
+It has less variance than Eq.~\eqref{eq:elbo}, because it removes the randomness in ``how many tokens did the coin flips mask''. Part~II shows that $\elbo'$ has a second, more intuitive meaning: the average over random generation orders of an AR-style log-likelihood.
+
+\paragraph{In ESPO's code.} \code{forward\_process} draws $l\in\{0,\dots,L\}$, spread evenly over the micro-batch with one random offset (stratified sampling), masks $l$ random answer positions, and returns $p_{\text{mask}}=l/(L+1)$. Then \code{\_get\_elbo} divides each masked token's cross-entropy by $p_{\text{mask}}$, i.e.\ multiplies it by $(L+1)/l$. This is Eq.~\eqref{eq:elbo-discrete} with $L+1$ grid points instead of $L$; a draw of $l=0$ masks nothing and contributes 0.
+
+\subsection*{Pre-training versus SFT}
 \begin{itemize}
-  \item \textbf{Why the $1/t$?} At level $t$ about $tL$ tokens are masked, so the sum has $\approx tL$ terms. Dividing by $t$ makes every noise level contribute on the same scale (``per masked token, times $L$''). Without it, heavily masked samples would dominate.
-  \item \textbf{The discrete version (the one actually used).} Instead of a continuous $t$, sample the \emph{number} of masked tokens $l\in\{1,\dots,L\}$ uniformly, and mask exactly $l$ positions chosen at random:
-  \begin{equation}
-  \elbo'_\theta(y\mid x)=\E_{l\sim\mathcal{U}\{1..L\}}\;\E_{y_l}\!\left[\frac{L}{l}\sum_{i=1}^{L}\mathbf 1[y_l^i=\M]\,\log p_\theta(y^i\mid y_l,x)\right].
-  \label{eq:elbo-discrete}
-  \end{equation}
-  Its expected value is the same, but it has less variance, because it removes the randomness in ``how many tokens did the coin flips mask''.
+  \item \textbf{Pre-training} has no prompt: the whole sequence (4096 tokens for LLaDA) is masked at level $t$. LLaDA-8B was pre-trained this way on 2.3T tokens.
+  \item \textbf{SFT} keeps the prompt clean and masks only the response, exactly as in Eq.~\eqref{eq:elbo}. LLaDA-8B-Instruct was fine-tuned on 4.5M prompt--response pairs.
+  \item \textbf{EOS padding.} During SFT, short responses are padded with \code{<|eos|>} up to the batch length, and the padding is treated as ordinary response tokens: it gets masked and predicted. The model therefore learns to fill the tail of the canvas with EOS. This is how a fixed-length model ``chooses'' its answer length, and it is why ESPO's 256-token completions end in a run of EOS tokens.
 \end{itemize}
 
-\section{Generation (sampling) in practice}
+\subsection*{A worked example: two-token answers}
+Take data with two equally likely answers, ``New York'' and ``Los Angeles'' ($L=2$), and a perfect mask predictor:
+\begin{center}
+\small
+\begin{tabular}{ll}
+\toprule
+Input & Perfect prediction \\
+\midrule
+\M\ \M & first slot: New $\tfrac12$, Los $\tfrac12$;\quad second slot: York $\tfrac12$, Angeles $\tfrac12$ \\
+New \M & second slot: York 1 \\
+\M\ York & first slot: New 1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Compute $\elbo'$ for $y=$ ``New York'' with Eq.~\eqref{eq:elbo-discrete}:
+\begin{itemize}
+  \item $l=1$ (probability $\tfrac12$): one slot masked, the other visible. The prediction is certain, so $\log p=0$. Contribution: 0.
+  \item $l=2$ (probability $\tfrac12$): both masked, weight $L/l=1$: $\log\tfrac12+\log\tfrac12=-2\log2$.
+\end{itemize}
+So $\elbo'=\tfrac12\cdot0+\tfrac12\cdot(-2\log2)=-\log2=\log\tfrac12$, which is \emph{exactly} the true log-probability. The bound is tight here because every order of writing the answer gives the same probability $\tfrac12$. The gap appears only when different orders disagree, which happens when the network's conditionals are not perfectly consistent with one joint distribution (Part~II). The same example reappears in Section~\ref{sec:parallel} to show what goes wrong in sampling.
 
-Generation runs the reverse process with $K$ steps. LLaDA's practical sampler (used in ESPO's training and evaluation):
+%----------------------------------------------------------------------
+\section{The network: LLaDA-8B}\label{sec:network}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{lL}
+\toprule
+Property & LLaDA-8B \\
+\midrule
+Architecture & LLaMA-style Transformer: RMSNorm, SwiGLU MLPs, rotary position embeddings, 32 layers, hidden size 4096 \\
+Attention & full bidirectional (no causal mask); plain multi-head attention, since there is no KV cache to save memory on \\
+Vocabulary & 126{,}464 tokens; the mask token is id \code{126336} (\code{mask\_id} in ESPO's \code{generate}) \\
+Input & prompt tokens followed by $L$ answer slots, some of them \M; no time input \\
+Output & logits of shape $[\text{sequence length}]\times[\text{vocabulary}]$; only rows at masked answer positions are used \\
+Training & pre-trained from scratch on 2.3T tokens, then SFT on 4.5M pairs \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{One forward pass, many predictions.} A single pass returns a prediction for \emph{every} position at once, exactly like an AR model returns all next-token distributions at once. The difference is what conditions each prediction: in LLaDA, every position sees every other position, including the \M{} slots to its right. The model always knows how much empty space is left.
+
+\paragraph{The cost of a step.} One step of generation is one full forward pass over prompt + answer, the same cost as one AR forward pass over the whole sequence. Because attention is bidirectional and the masked slots change at every step, no key or value is ever final, so nothing can be cached (note 01, Section~6). A 256-token answer in 128 steps costs 128 full passes.
+
+\paragraph{Dream is slightly different.} Dream-7B is converted from the AR model Qwen2.5-7B and keeps its ``shifted'' output convention: the logits at position $i$ predict token $i{+}1$. ESPO's \code{get\_logits} handles this by dropping the last logit row for non-LLaDA models. LLaDA predicts each position at its own index.
+
+%----------------------------------------------------------------------
+\section{Generation in detail}\label{sec:sampling}
+
+The reverse process of Section~\ref{sec:reverse} is a \emph{family} of samplers: the network is fixed, but how many tokens to reveal per step, and which ones, is up to us. This section goes from the textbook sampler to the one that produces ESPO's rollouts.
+
+\subsection{The textbook sampler}
+Pick $K$ steps, $t_k=k/K$, and run Eq.~\eqref{eq:reverse} from $t=1$ down to $t=0$. At step $t\to s$, each masked slot is revealed with probability $(t-s)/t$; for $t=k/K$, $s=(k-1)/K$ that is $1/k$. On average $L/K$ tokens are revealed per step, at uniformly random positions, each drawn from the network's prediction for that slot. Every step is one forward pass, so the cost is $K$ passes.
+
+\subsection{Parallel decoding and the factorization error}\label{sec:parallel}
+Go back to the ``New York / Los Angeles'' model and generate with $K=1$ step, i.e.\ reveal both slots at once from the all-masked input. Each slot draws from its own marginal:
+\begin{center}
+\small
+\begin{tabular}{lcc}
+\toprule
+Output & One step (both at once) & Two steps (one at a time) \\
+\midrule
+New York & $1/4$ & $1/2$ \\
+Los Angeles & $1/4$ & $1/2$ \\
+New Angeles & $1/4$ & 0 \\
+Los York & $1/4$ & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+With one step, half the outputs are nonsense, even though the network is perfect. With two steps, the second token is predicted \emph{after} seeing the first, and the output is exactly right. This is the \textbf{factorization error}: tokens revealed in the same step are sampled as if independent, but the true joint is not a product of marginals.
+
+Two consequences:
+\begin{itemize}
+  \item \textbf{Quality trades against steps.} With exactly one token revealed per step ($K=L$), there is no factorization error at all. The sampler is then an any-order AR model with a random order. Fewer steps means more tokens per step and more error. ESPO uses $K=128$ for $L=256$: 2 tokens per step.
+  \item \textbf{The error is small when the network is confident.} If a slot's top token has probability near 1, there is little to get wrong by fixing it early. That is the basis of confidence-threshold decoding (Fast-dLLM, note 01 Section~6): reveal \emph{every} slot above a threshold in one step. Their Theorem~1 makes this precise for greedy decoding.
+\end{itemize}
+
+\subsection{Choosing which tokens to reveal: ``remasking'' rules}\label{sec:remasking}
+LLaDA's practical sampler differs from the textbook one in two ways. It reveals a \emph{fixed} number of tokens per step ($L/K$) instead of a random number, and it chooses \emph{which} ones by a rule. LLaDA calls this ``remasking'': predict every masked slot, then put back the \M{} on all but the chosen few. The common rules:
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.0cm}L>{\raggedright\arraybackslash}p{2.4cm}}
+\toprule
+Rule & Reveal the slots with the highest \dots & GSM8K, LLaDA-8B \\
+\midrule
+random & random score (matches the textbook sampler) & 63.8 \\
+low-confidence & probability of the token just sampled there & 71.3 \\
+margin & gap between the top-2 probabilities & 72.4 \\
+entropy & lowest predictive entropy (used by Dream) & --- \\
+\bottomrule
+\end{tabularx}
+
+\smallskip
+{\footnotesize Accuracies are the full-step baselines from Prophet's Table~3b. The setting is apparently $L=128$, whose full-step score in their Table~3a is the same 71.3. ESPO uses low-confidence.}
+\end{center}
+The confidence-based rules win because of the crossword effect: committing the easy, near-certain tokens first gives the hard tokens more context by the time they are decided. They also keep the factorization error small, because the tokens committed together are the confident ones.
+
+\subsection{Semi-autoregressive blocks}
+Low-confidence decoding over the whole 256-slot canvas has a failure mode in instruction-tuned models. The EOS padding at the end of the canvas is the most predictable thing in the sequence (SFT trained the model to pad), so it gets committed first. The model then fixes the answer length very early, often too short, before deciding what to say. LLaDA's fix is \textbf{semi-autoregressive block decoding}:
+\begin{itemize}
+  \item split the answer into blocks of $B$ tokens (ESPO: $B=32$, so 8 blocks);
+  \item give each block $K/(\text{number of blocks})$ steps (ESPO: $128/8=16$ steps, 2 tokens per step);
+  \item only slots in the \emph{current} block are allowed to be revealed: later slots get confidence $-\infty$;
+  \item finish block $b$ before opening block $b{+}1$.
+\end{itemize}
+Later blocks are still in the input as \M{} tokens, and the network attends to them, so it still knows how much space remains. Blocks make generation roughly left to right at a coarse scale and any-order within each block. Note 01 (Prophet) shows the price: block size interacts strongly with quality, and large blocks collapse (GSM8K drops to 33.1 at block length 128).
+
+\subsection{Temperature and the Gumbel trick}
+ESPO's \code{add\_gumbel\_noise} computes $\exp(\text{logits})/(-\log u)^{T}$ with $u\sim\mathcal U(0,1)$, and then takes an argmax. Taking logs, that argmax is
+\[
+\arg\max_v\big(\text{logit}_v-T\log(-\log u_v)\big)=\arg\max_v\big(\text{logit}_v+T\,g_v\big),\qquad g_v\sim\text{Gumbel}(0,1),
+\]
+which is the Gumbel-max trick: it is an exact sample from $\mathrm{softmax}(\text{logits}/T)$. $T=0$ skips the noise and gives greedy decoding (ESPO's evaluation). $T=1$ samples from the model's own distribution (ESPO's rollouts, \code{generation\_temperature: 1.0}). The code uses float64 for the noise; its comment cites arXiv:2409.02908, which found that low-precision Gumbel sampling quietly lowers the effective temperature of masked diffusion models.
+
+\paragraph{A subtlety in the low-confidence rule.} The confidence used for choosing slots is the \emph{un-noised} probability of the \emph{sampled} token. If the Gumbel noise picks an unlikely token at some slot, that slot gets a low confidence and is usually not committed this step. At the next step the slot is predicted and sampled again. So the sampler tends to reject unlikely draws, and the rollouts are sharper (lower-entropy) than temperature 1 suggests. This is my reading of the code, not something the papers measure, but it matters for RL: the rollouts' diversity is not the model's.
+
+\subsection{The sampler as ESPO runs it}
+\begin{algorithm}[h]
+\caption{LLaDA generation as in \code{ESPOTrainer.generate} (\code{espo/espo\_trainer.py})}
+\begin{algorithmic}[1]
+\State $\mathbf{x}\gets[x;\ \M^{L}]$ \Comment{prompt followed by $L=256$ masks}
+\For{each block $b=1,\dots,L/B$} \Comment{$B=32$: 8 blocks}
+  \State $n\gets$ tokens to reveal per step in this block \Comment{ESPO: 2}
+  \For{$i=1,\dots,K\,B/L$} \Comment{16 steps per block}
+    \State $\text{logits}\gets\text{model}(\mathbf x)$ \Comment{one full forward pass, no cache}
+    \State $\hat x^j\gets\arg\max(\text{logits}^j+T\,g^j)$ for every position $j$ \Comment{a sample per slot}
+    \State $c^j\gets\mathrm{softmax}(\text{logits}^j)[\hat x^j]$ \Comment{confidence of that sample}
+    \State $c^j\gets-\infty$ if slot $j$ is already revealed or lies after block $b$
+    \State reveal the $n$ slots with the largest $c^j$: $\mathbf x^j\gets\hat x^j$ \Comment{all other samples are discarded}
+  \EndFor
+\EndFor
+\State \Return $\mathbf x$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.5,0.6) {};
+  \node[font=\footnotesize] at (2.95,0.55) {block 1};
+  \node[font=\footnotesize] at (7.67,0.55) {block 2};
+  \node[anchor=east,font=\small] at (0.5,0) {start};
+  \tokrow{0}{0}{tokm/[M], tokm/[M], tokm/[M], tokm/[M], tokm/[M], tokm/[M], tokm/[M], tokm/[M]}
+  \node[anchor=east,font=\small] at (0.5,-0.7) {step 1};
+  \tokrow{-0.7}{0}{tokn/<a>, tokm/[M], tokm/[M], tokn/{</a>}, tokm/[M], tokm/[M], tokm/[M], tokm/[M]}
+  \node[anchor=east,font=\small] at (0.5,-1.4) {step 2};
+  \tokrow{-1.4}{0}{tokc/<a>, tokn/3*, tokn/4, tokc/{</a>}, tokm/[M], tokm/[M], tokm/[M], tokm/[M]}
+  \node[anchor=east,font=\small] at (0.5,-2.1) {step 3};
+  \tokrow{-2.1}{0}{tokc/<a>, tokc/3*, tokc/4, tokc/{</a>}, tokm/[M], tokm/[M], tokn/eos, tokn/eos}
+  \node[anchor=east,font=\small] at (0.5,-2.8) {step 4};
+  \tokrow{-2.8}{0}{tokc/<a>, tokc/3*, tokc/4, tokc/{</a>}, tokn/eos, tokn/eos, tokc/eos, tokc/eos}
+  \draw[dashed,thick,black!50] (5.31,0.4) -- (5.31,-3.15);
+\end{tikzpicture}
+\caption{A toy run of the block sampler: $L=8$, blocks of $B=4$, $K=4$ steps, so 2 tokens per step and 2 steps per block. Within block 1 the most confident tokens (the answer tags) are committed first, then the content. Block 2 cannot be touched until block 1 is finished, even though its EOS padding was predictable from the start. Without blocks, a low-confidence sampler would have committed that padding at step 1.}
+\label{fig:block-trace}
+\end{figure}
+
+\subsection{What distribution do the rollouts come from?}\label{sec:what-sampler}
+This matters for RL, because ESPO's likelihood (the ELBO) is a statement about one particular distribution, and the rollouts come from another. Three gaps separate them:
 \begin{enumerate}
-  \item Start with $x$ followed by $L$ masks.
-  \item At each step, run the mask predictor and get a prediction (and a confidence) for every masked slot.
-  \item \textbf{Commit} the $L/K$ most confident predictions (``low-confidence remasking''). All other slots stay masked, even if the model had a guess for them.
-  \item \textbf{Semi-autoregressive blocks.} The answer is split into blocks of 32 tokens, and block $b$ is finished before block $b{+}1$ is opened. This keeps the model from writing the end of the answer before the beginning.
+  \item \textbf{Parallel decoding.} The ELBO's any-order reading (Part~II) is about writing one token at a time. The sampler writes 2 per step, each drawn independently from its marginal.
+  \item \textbf{A data-dependent order.} The ELBO averages over \emph{uniformly random} orders. The low-confidence rule picks the order from the model's own confidence, which depends on the tokens sampled so far, and it tends to reject unlikely draws (the subtlety above).
+  \item \textbf{Blocks.} The sampler only uses orders that go block by block. The ELBO averages over all $L!$ orders, most of which do not.
 \end{enumerate}
-In ESPO's Sudoku/Countdown setup, $L=256$ and $K=128$ (2 tokens per step). Each step is a \emph{full} forward pass over prompt + answer, and there is no KV cache, because the sequence changes everywhere. This is why generation dominates the compute (see note 01).
+None of these is a bug: they are why the sampler works well. But ESPO, like every RL method for dLLMs, scores a rollout as if it had come from the ELBO's distribution. Keep that gap in mind for Part~IV's caveat; it is a natural place to look for improvements.
 
 \begin{takeaway}
-A dLLM is a bidirectional Transformer that predicts masked tokens. It is \emph{trained} by masking random subsets of a clean answer and scoring the predictions (the ELBO). It \emph{generates} by starting fully masked and committing its most confident predictions a few at a time.
+A dLLM is a bidirectional Transformer that predicts hidden tokens from visible ones, with no notion of time. It is \emph{trained} by masking a random fraction of a clean answer and scoring its predictions with a $1/t$ weight: that weighted cross-entropy is exactly the diffusion ELBO. It \emph{generates} by starting from an all-masked canvas and committing a few predictions per step: the most confident ones, block by block, each drawn independently. The fewer the steps, the larger the error from drawing tokens independently, and the sampler that produces the RL rollouts is not the distribution that the ELBO describes.
 \end{takeaway}
 
 %======================================================================
@@ -424,7 +702,7 @@ k_1=\Delta,\qquad k_2=\tfrac12\Delta^2,\qquad k_3=e^{-\Delta}-1+\Delta.
 \end{algorithm}
 
 \begin{caveat}
-The answers are produced by a \emph{specific sampler}: confidence-based unmasking, blocks of 32, temperature 0.9. That sampler is not the same as the ``average over random orders'' distribution that the ELBO describes. ESPO, like every other method in this family, treats the ELBO as the log-probability of whatever the sampler produced. It works well in practice, but it is an approximation, and it is a reasonable place to look for improvements.
+The answers are produced by a \emph{specific sampler}: confidence-based unmasking, blocks of 32, 2 tokens per step, temperature 1.0. Section~\ref{sec:what-sampler} lists the three ways this sampler differs from the ``average over random orders'' distribution that the ELBO describes. ESPO, like every other method in this family, treats the ELBO as the log-probability of whatever the sampler produced. It works well in practice, but it is an approximation, and it is a reasonable place to look for improvements.
 \end{caveat}
 
 \section{Why sequence-level helps most on puzzles}
