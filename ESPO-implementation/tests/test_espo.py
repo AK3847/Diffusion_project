@@ -1,0 +1,263 @@
+"""Unit tests for ESPO core math, masking, ELBO estimation, and task verifiers."""
+
+import pytest
+import torch
+import torch.nn as nn
+
+from espo.diffusion import (
+    _build_block_diffusion_elbo_mask,
+    estimate_elbo,
+    forward_process,
+    generate,
+)
+from espo.loss import compute_kl, espo_loss
+from espo.tasks import (
+    generate_countdown_samples,
+    generate_sudoku_samples,
+    score_completion,
+)
+
+
+class _DummyOutput:
+    def __init__(self, logits: torch.Tensor):
+        self.logits = logits
+
+
+class _DummyMDLM(nn.Module):
+    """Tiny deterministic bidirectional token-to-logit model for testing."""
+
+    def __init__(self, vocab_size: int = 32, hidden: int = 16):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, hidden)
+        self.proj = nn.Linear(hidden, vocab_size)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask=None):
+        h = torch.tanh(self.emb(input_ids))
+        return _DummyOutput(self.proj(h))
+
+
+def test_forward_process_determinism_and_prompt_preservation():
+    seq = torch.arange(20).unsqueeze(0).repeat(4, 1)  # [4, 20]
+    prompt_len = 6
+    mask_id = 99
+
+    noisy_a, ratio_a = forward_process(seq, prompt_len=prompt_len, mask_id=mask_id, seed=12345)
+    noisy_b, ratio_b = forward_process(seq, prompt_len=prompt_len, mask_id=mask_id, seed=12345)
+    noisy_c, _ = forward_process(seq, prompt_len=prompt_len, mask_id=mask_id, seed=99999)
+
+    assert torch.equal(noisy_a, noisy_b)
+    assert torch.equal(ratio_a, ratio_b)
+    assert not torch.equal(noisy_a, noisy_c)
+    assert torch.equal(noisy_a[:, :prompt_len], seq[:, :prompt_len])
+
+    comp_len = seq.shape[1] - prompt_len
+    actual_counts = (noisy_a[:, prompt_len:] == mask_id).sum(dim=1)
+    expected_counts = torch.round(ratio_a.squeeze(1) * (comp_len + 1)).long()
+    assert torch.equal(actual_counts, expected_counts)
+
+
+def test_estimate_elbo_coupled_and_boundary_cases():
+    torch.manual_seed(0)
+    vocab_size, mask_id, prompt_len, comp_len = 32, 31, 4, 8
+    model = _DummyMDLM(vocab_size=vocab_size)
+    # Batch size == comp_len + 1 guarantees stratified forward_process hits both l=0 and l=L
+    seq = torch.randint(0, vocab_size - 1, (comp_len + 1, prompt_len + comp_len))
+
+    seeds = [0, 1]
+    elbo_coupled = estimate_elbo(model, seq, prompt_len, mask_id, seeds=seeds, coupled=True)
+    elbo_uncoupled = estimate_elbo(model, seq, prompt_len, mask_id, seeds=seeds, coupled=False)
+
+    assert elbo_coupled.shape == (comp_len + 1,)
+    assert elbo_uncoupled.shape == (comp_len + 1,)
+    assert torch.isfinite(elbo_coupled).all()
+    assert torch.isfinite(elbo_uncoupled).all()
+
+    # Gradient flow check
+    elbo_coupled.sum().backward()
+    grad_norm = sum(p.grad.abs().sum().item() for p in model.parameters() if p.grad is not None)
+    assert grad_norm > 0.0
+
+
+def test_estimate_elbo_batch_slice_invariance():
+    torch.manual_seed(3)
+    model = _DummyMDLM(vocab_size=24).eval()
+    seq = torch.randint(0, 23, (6, 12))
+    with torch.no_grad():
+        full = estimate_elbo(model, seq, prompt_len=4, mask_id=23, seeds=[42, 99], coupled=True)
+        part1 = estimate_elbo(
+            model, seq[:2], prompt_len=4, mask_id=23, seeds=[42, 99], coupled=True, row_offset=0, total_batch=6
+        )
+        part2 = estimate_elbo(
+            model, seq[2:], prompt_len=4, mask_id=23, seeds=[42, 99], coupled=True, row_offset=2, total_batch=6
+        )
+    assert torch.allclose(full, torch.cat([part1, part2], dim=0), atol=1e-5)
+
+
+def test_estimate_elbo_shift_logits_path():
+    torch.manual_seed(1)
+    model = _DummyMDLM(vocab_size=24)
+    seq = torch.randint(0, 23, (2, 10))
+    elbo = estimate_elbo(model, seq, prompt_len=4, mask_id=23, seeds=[7, 11], coupled=True, shift_logits=True)
+    assert elbo.shape == (2,)
+    assert torch.isfinite(elbo).all()
+
+
+def test_generate_smoke():
+    torch.manual_seed(2)
+    model = _DummyMDLM(vocab_size=24)
+    prompt_ids = torch.randint(0, 20, (2, 5))
+    attn = torch.ones_like(prompt_ids)
+    out = generate(
+        model,
+        prompt_ids=prompt_ids,
+        attention_mask=attn,
+        mask_id=23,
+        gen_length=8,
+        steps=4,
+        block_length=4,
+        temperature=0.0,
+    )
+    assert out.shape == (2, 13)
+    assert torch.equal(out[:, :5], prompt_ids)
+    assert (out[:, 5:] != 23).all()
+
+
+def test_generate_fast_dllm_threshold_parallel():
+    torch.manual_seed(2)
+    model = _DummyMDLM(vocab_size=24)
+    prompt_ids = torch.randint(0, 20, (2, 5))
+    attn = torch.ones_like(prompt_ids)
+    out = generate(
+        model,
+        prompt_ids=prompt_ids,
+        attention_mask=attn,
+        mask_id=23,
+        gen_length=8,
+        steps=4,
+        block_length=4,
+        temperature=0.0,
+        use_prefix_cache=True,
+        confidence_threshold=0.05,
+    )
+    assert out.shape == (2, 13)
+    assert torch.equal(out[:, :5], prompt_ids)
+    assert (out[:, 5:] != 23).all()
+
+
+def test_block_diffusion_mask_no_leakage_and_causal_structure():
+    # prompt_len=4 (with 1 left pad token on row 0), comp_len=6, block_length=2 -> 3 blocks
+    attn = torch.tensor([[0, 1, 1, 1], [1, 1, 1, 1]])
+    mask = _build_block_diffusion_elbo_mask(
+        attn_mask_2d=attn, prompt_len=4, comp_len=6, block_length=2, dtype=torch.float32, device=torch.device("cpu")
+    )
+    assert mask.shape == (2, 1, 16, 16)
+    allowed = mask == 0.0
+
+    # Row 0: left-padded kv=0 must never be attended to
+    assert not allowed[0, 0, :, 0].any()
+    assert allowed[1, 0, 10:, 0].all()
+
+    # Noisy block 0 (queries 10, 11): attends to prompt [0..3], NOT clean blocks [4..9], YES noisy [10, 11]
+    assert not allowed[1, 0, 10:12, 4:10].any()
+    assert allowed[1, 0, 10:12, 10:12].all()
+    assert not allowed[1, 0, 10:12, 12:16].any()
+
+    # Noisy block 1 (queries 12, 13): attends to prompt + clean block 0 [4, 5], NOT clean block 1 [6, 7], YES noisy [12, 13]
+    assert allowed[1, 0, 12:14, 4:6].all()
+    assert not allowed[1, 0, 12:14, 6:10].any()
+    assert allowed[1, 0, 12:14, 12:14].all()
+    assert not allowed[1, 0, 12:14, 10:12].any()
+
+
+def test_kl_estimators_and_espo_loss():
+    elbo_theta = torch.tensor([-10.0, -20.0], requires_grad=True)
+    elbo_ref = torch.tensor([-10.0, -22.0])
+    elbo_old = torch.tensor([-10.0, -22.0])
+    advantages = torch.tensor([1.0, -1.0])
+
+    k2 = compute_kl(elbo_theta, elbo_ref, estimator="k2")
+    k3 = compute_kl(elbo_theta, elbo_ref, estimator="k3")
+    k1 = compute_kl(elbo_theta, elbo_ref, estimator="k1")
+
+    assert torch.isclose(k2[0], torch.tensor(0.0))
+    assert torch.isclose(k2[1], torch.tensor(2.0))
+    assert torch.isclose(k3[1], torch.exp(torch.tensor(-2.0)) - 1.0 + 2.0)
+    assert torch.isclose(k1[1], torch.tensor(2.0))
+
+    with pytest.raises(ValueError):
+        compute_kl(elbo_theta, elbo_ref, estimator="invalid")
+
+    loss, metrics = espo_loss(
+        elbo_theta=elbo_theta,
+        elbo_old=elbo_old,
+        advantages=advantages,
+        seq_len=10,
+        clip_eps=0.2,
+        elbo_ref=elbo_ref,
+        beta=0.01,
+        kl_estimator="k2",
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert elbo_theta.grad is not None and torch.isfinite(elbo_theta.grad).all()
+    assert metrics["kl"] >= 0.0
+
+    # Clipping check for large positive/negative ratio shifts
+    elbo_hi = torch.tensor([100.0, -100.0])
+    elbo_base = torch.tensor([0.0, 0.0])
+    adv = torch.tensor([1.0, -1.0])
+    clip_loss, clip_metrics = espo_loss(
+        elbo_theta=elbo_hi,
+        elbo_old=elbo_base,
+        advantages=adv,
+        seq_len=10,
+        clip_eps=0.2,
+        beta=0.0,
+    )
+    assert clip_metrics["clip_frac"] == pytest.approx(1.0)
+    # Clipped values: 1.2 * 1.0 = 1.2 and 0.8 * (-1.0) = -0.8 -> mean = 0.2 -> negated = -0.2
+    assert torch.isclose(clip_loss, torch.tensor(-0.2))
+
+
+def test_sudoku_generator_and_scorer():
+    samples = generate_sudoku_samples(5, seed=42)
+    assert len(samples) == 5
+    s = samples[0]
+    sol = s.metadata["solution"]
+    assert len(sol) == 16 and set(sol) == {"1", "2", "3", "4"}
+
+    rew_perfect, exact_perfect = score_completion("sudoku", f"<answer>\n{sol}\n</answer>", s.metadata)
+    assert rew_perfect == pytest.approx(1.0)
+    assert exact_perfect is True
+
+    rew_bad, exact_bad = score_completion("sudoku", "no tags here", s.metadata)
+    assert rew_bad == 0.0 and exact_bad is False
+
+
+def test_countdown_generator_and_scorer():
+    samples = generate_countdown_samples(5, seed=7)
+    assert len(samples) == 5
+    nums = [12, 5, 3]
+    meta = {"nums": nums, "target": 57}
+
+    rew_ok, ok = score_completion("countdown", "<answer>12 * 5 - 3</answer>", meta)
+    assert rew_ok == 1.0 and ok is True
+
+    rew_fmt, ok_fmt = score_completion("countdown", "<answer>12 + 5 + 3</answer>", meta)
+    assert rew_fmt == pytest.approx(0.15) and ok_fmt is False
+
+    rew_cheat, ok_cheat = score_completion("countdown", "<answer>57</answer>", meta)
+    assert rew_cheat == pytest.approx(0.05) and ok_cheat is False
+
+    rew_unsafe, ok_unsafe = score_completion("countdown", "<answer>__import__('os')</answer>", meta)
+    assert rew_unsafe == pytest.approx(0.05) and ok_unsafe is False
+
+    rew_no_tag, ok_no_tag = score_completion("countdown", "57", meta)
+    assert rew_no_tag == 0.0 and ok_no_tag is False
+
+
+def test_gsm8k_scorer():
+    meta = {"answer": "42"}
+    assert score_completion("gsm8k", "Reasoning... \\boxed{42}", meta) == (1.0, True)
+    assert score_completion("gsm8k", "Reasoning... \\boxed{1,000}", {"answer": "1000"}) == (1.0, True)
+    assert score_completion("gsm8k", "Reasoning... \\boxed{41}", meta) == (0.0, False)

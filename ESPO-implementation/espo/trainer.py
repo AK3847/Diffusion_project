@@ -1,0 +1,428 @@
+"""Clean, self-contained ESPO trainer in pure PyTorch."""
+
+import copy
+import dataclasses
+import json
+import os
+import random
+import time
+from typing import Optional
+
+import torch
+from tqdm import tqdm
+
+from .config import ESPOConfig
+from .diffusion import estimate_elbo, generate
+from .loss import espo_loss
+from .tasks import TaskSample, score_completion
+
+
+def _load_dotenv(env_path: str = ".env") -> None:
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+class ESPOTrainer:
+    """ELBO-based Sequence-level Policy Optimization trainer for Masked Diffusion LMs."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        tokenizer,
+        mask_token_id: int,
+        task_name: str,
+        config: ESPOConfig,
+    ):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.mask_token_id = mask_token_id
+        self.task_name = task_name
+        self.cfg = config
+        self.device = next(model.parameters()).device
+
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise ValueError("No trainable parameters found in model.")
+
+        self.optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=config.lr,
+            betas=config.betas,
+            weight_decay=config.weight_decay,
+        )
+
+        # If LoRA is enabled, disable_adapter() gives the exact reference model at zero VRAM cost.
+        if config.beta > 0.0 and not config.use_lora:
+            self.ref_model: Optional[torch.nn.Module] = copy.deepcopy(model).eval()
+            for p in self.ref_model.parameters():
+                p.requires_grad_(False)
+        else:
+            self.ref_model = None
+
+    def _format_prompts(self, samples: list[TaskSample]) -> tuple[torch.Tensor, torch.Tensor]:
+        texts: list[str] = []
+        for sample in samples:
+            try:
+                text = self.tokenizer.apply_chat_template(
+                    sample.prompt,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    enable_thinking=self.cfg.enable_thinking,
+                )
+            except TypeError:
+                text = self.tokenizer.apply_chat_template(
+                    sample.prompt,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                )
+            texts.append(text)
+
+        encoded = self.tokenizer(
+            texts,
+            return_tensors="pt",
+            padding=True,
+            padding_side="left",
+            add_special_tokens=False,
+        )
+        return encoded["input_ids"].to(self.device), encoded["attention_mask"].to(self.device)
+
+    @torch.no_grad()
+    def _compute_ref_elbo(
+        self,
+        seq: torch.Tensor,
+        prompt_len: int,
+        seeds: list[int],
+        attn_mask: torch.Tensor,
+        row_offset: int,
+        total_batch: int,
+    ) -> torch.Tensor:
+        if self.cfg.use_lora:
+            with self.model.disable_adapter():
+                return estimate_elbo(
+                    self.model,
+                    seq,
+                    prompt_len,
+                    self.mask_token_id,
+                    seeds=seeds,
+                    coupled=self.cfg.coupled_sampling,
+                    shift_logits=self.cfg.shift_logits,
+                    attention_mask=attn_mask,
+                    row_offset=row_offset,
+                    total_batch=total_batch,
+                    block_diffusion=self.cfg.block_diffusion,
+                    block_length=self.cfg.block_length,
+                )
+        assert self.ref_model is not None
+        return estimate_elbo(
+            self.ref_model,
+            seq,
+            prompt_len,
+            self.mask_token_id,
+            seeds=seeds,
+            coupled=self.cfg.coupled_sampling,
+            shift_logits=self.cfg.shift_logits,
+            attention_mask=attn_mask,
+            row_offset=row_offset,
+            total_batch=total_batch,
+            block_diffusion=self.cfg.block_diffusion,
+            block_length=self.cfg.block_length,
+        )
+
+    def _save_checkpoint(self, step: int) -> str:
+        ckpt_dir = os.path.join(self.cfg.output_dir, f"step_{step}")
+        os.makedirs(ckpt_dir, exist_ok=True)
+        self.model.save_pretrained(ckpt_dir)
+        self.tokenizer.save_pretrained(ckpt_dir)
+        return ckpt_dir
+
+    @torch.no_grad()
+    def _run_validation(
+        self,
+        step: int,
+        val_samples: list[TaskSample],
+        wandb_run=None,
+    ) -> dict[str, float]:
+        self.model.eval()
+        gen_bs = min(self.cfg.gen_batch_size, len(val_samples))
+        all_decoded: list[str] = []
+        for start in range(0, len(val_samples), gen_bs):
+            batch = val_samples[start : start + gen_bs]
+            prompt_ids, prompt_mask = self._format_prompts(batch)
+            prompt_len = prompt_ids.shape[1]
+            out = generate(
+                model=self.model,
+                prompt_ids=prompt_ids,
+                attention_mask=prompt_mask,
+                mask_id=self.mask_token_id,
+                gen_length=self.cfg.gen_length,
+                steps=self.cfg.diffusion_steps,
+                block_length=self.cfg.block_length,
+                temperature=self.cfg.eval_temperature,
+                remasking=self.cfg.remasking,
+                shift_logits=self.cfg.shift_logits,
+                use_prefix_cache=self.cfg.use_prefix_cache,
+                confidence_threshold=self.cfg.confidence_threshold,
+                block_diffusion=self.cfg.block_diffusion,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+            all_decoded.extend(
+                self.tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
+            )
+
+        total_rew = 0.0
+        total_acc = 0
+        lines = []
+        for idx, (text, sample) in enumerate(zip(all_decoded, val_samples)):
+            rew, ok = score_completion(self.task_name, text, sample.metadata)
+            total_rew += rew
+            total_acc += int(ok)
+            if idx < self.cfg.eval_preview_count:
+                preview = text.replace("\n", "\\n")[:220]
+                lines.append(
+                    f"  [Sample {idx}] score={rew:.3f} ok={ok} | meta={sample.metadata} | out={preview!r}"
+                )
+
+        val_metrics = {
+            "val_reward": total_rew / float(len(val_samples)),
+            "val_accuracy": total_acc / float(len(val_samples)),
+        }
+        tqdm.write(
+            f"[Val @ step {step}] acc={val_metrics['val_accuracy']:.3f} | "
+            f"reward={val_metrics['val_reward']:.3f}"
+        )
+        for line in lines:
+            tqdm.write(line)
+        if wandb_run is not None:
+            wandb_run.log(val_metrics, step=step)
+        return val_metrics
+
+    def train(
+        self,
+        dataset: list[TaskSample],
+        val_dataset: Optional[list[TaskSample]] = None,
+    ) -> None:
+        if not dataset:
+            raise ValueError("Training dataset is empty.")
+
+        os.makedirs(self.cfg.output_dir, exist_ok=True)
+        metrics_path = os.path.join(self.cfg.output_dir, "metrics.jsonl")
+        rng = random.Random(self.cfg.seed)
+
+        wandb_run = None
+        if self.cfg.use_wandb:
+            _load_dotenv()
+            import wandb
+
+            wandb_run = wandb.init(
+                project=self.cfg.wandb_project,
+                name=self.cfg.wandb_run_name or os.path.basename(os.path.abspath(self.cfg.output_dir)),
+                config=dataclasses.asdict(self.cfg),
+            )
+
+        num_prompts = self.cfg.prompts_per_step
+        group_size = self.cfg.group_size
+        total_rollouts = num_prompts * group_size
+        gen_bs = min(self.cfg.gen_batch_size, total_rollouts)
+        micro_bs = min(self.cfg.micro_batch_size, total_rollouts)
+
+        pbar = tqdm(range(1, self.cfg.total_steps + 1), desc=f"ESPO ({self.task_name})")
+
+        try:
+            for step in pbar:
+                step_start = time.time()
+                if self.device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(self.device)
+                prompt_samples = [rng.choice(dataset) for _ in range(num_prompts)]
+                repeated_samples = [s for s in prompt_samples for _ in range(group_size)]
+
+                prompt_ids, prompt_mask = self._format_prompts(repeated_samples)
+                prompt_len = prompt_ids.shape[1]
+
+                # 1. Rollout generation under current policy (Fast-dLLM v1 + gen_bs)
+                self.model.eval()
+                seqs_list: list[torch.Tensor] = []
+                for start in range(0, total_rollouts, gen_bs):
+                    end = min(start + gen_bs, total_rollouts)
+                    out = generate(
+                        model=self.model,
+                        prompt_ids=prompt_ids[start:end],
+                        attention_mask=prompt_mask[start:end],
+                        mask_id=self.mask_token_id,
+                        gen_length=self.cfg.gen_length,
+                        steps=self.cfg.diffusion_steps,
+                        block_length=self.cfg.block_length,
+                        temperature=self.cfg.train_temperature,
+                        remasking=self.cfg.remasking,
+                        shift_logits=self.cfg.shift_logits,
+                        use_prefix_cache=self.cfg.use_prefix_cache,
+                        confidence_threshold=self.cfg.confidence_threshold,
+                        block_diffusion=self.cfg.block_diffusion,
+                        eos_token_id=self.tokenizer.eos_token_id,
+                    )
+                    seqs_list.append(out)
+                full_seqs = torch.cat(seqs_list, dim=0)  # [N, prompt_len + gen_length]
+                full_attn = torch.nn.functional.pad(prompt_mask, (0, self.cfg.gen_length), value=1)
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+                # 2. Verifiable reward scoring & group-relative advantage (Eq. 4)
+                completion_ids = full_seqs[:, prompt_len:]
+                decoded = self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
+
+                rewards_list: list[float] = []
+                correct_count = 0
+                for text, sample in zip(decoded, repeated_samples):
+                    rew, is_correct = score_completion(self.task_name, text, sample.metadata)
+                    rewards_list.append(rew)
+                    correct_count += int(is_correct)
+
+                rewards = torch.tensor(rewards_list, device=self.device, dtype=torch.float32)
+                grouped = rewards.view(num_prompts, group_size)
+                advantages = (grouped - grouped.mean(dim=1, keepdim=True)).reshape(-1)
+
+                # 3. Pre-sample MC mask seeds (num_iterations x num_mc) for antithetic sharing
+                iter_seeds = [
+                    [rng.randint(0, 2**31 - 1) for _ in range(self.cfg.num_mc)]
+                    for _ in range(self.cfg.num_iterations)
+                ]
+
+                # 4. Precompute old-policy & reference-policy ELBOs (no grad)
+                old_elbos_per_iter: list[torch.Tensor] = []
+                ref_elbos_per_iter: list[Optional[torch.Tensor]] = []
+                with torch.no_grad():
+                    for seeds in iter_seeds:
+                        old_chunks = []
+                        ref_chunks = []
+                        for start in range(0, total_rollouts, gen_bs):
+                            end = min(start + gen_bs, total_rollouts)
+                            old_chunks.append(
+                                estimate_elbo(
+                                    self.model,
+                                    full_seqs[start:end],
+                                    prompt_len,
+                                    self.mask_token_id,
+                                    seeds=seeds,
+                                    coupled=self.cfg.coupled_sampling,
+                                    shift_logits=self.cfg.shift_logits,
+                                    attention_mask=full_attn[start:end],
+                                    row_offset=start,
+                                    total_batch=total_rollouts,
+                                    block_diffusion=self.cfg.block_diffusion,
+                                    block_length=self.cfg.block_length,
+                                )
+                            )
+                            if self.cfg.beta > 0.0:
+                                ref_chunks.append(
+                                    self._compute_ref_elbo(
+                                        full_seqs[start:end],
+                                        prompt_len,
+                                        seeds=seeds,
+                                        attn_mask=full_attn[start:end],
+                                        row_offset=start,
+                                        total_batch=total_rollouts,
+                                    )
+                                )
+                        old_elbos_per_iter.append(torch.cat(old_chunks, dim=0))
+                        ref_elbos_per_iter.append(
+                            torch.cat(ref_chunks, dim=0) if self.cfg.beta > 0.0 else None
+                        )
+
+                # 5. Policy update iterations (mu steps reusing rollouts)
+                self.model.train()
+                agg_metrics = {"loss": 0.0, "policy_loss": 0.0, "kl": 0.0, "clip_frac": 0.0}
+                grad_norm_val = 0.0
+
+                for itr_idx in range(self.cfg.num_iterations):
+                    seeds = iter_seeds[itr_idx]
+                    old_elbos = old_elbos_per_iter[itr_idx]
+                    ref_elbos = ref_elbos_per_iter[itr_idx]
+
+                    self.optimizer.zero_grad(set_to_none=True)
+                    for start in range(0, total_rollouts, micro_bs):
+                        end = min(start + micro_bs, total_rollouts)
+                        elbo_theta = estimate_elbo(
+                            self.model,
+                            full_seqs[start:end],
+                            prompt_len,
+                            self.mask_token_id,
+                            seeds=seeds,
+                            coupled=self.cfg.coupled_sampling,
+                            shift_logits=self.cfg.shift_logits,
+                            attention_mask=full_attn[start:end],
+                            row_offset=start,
+                            total_batch=total_rollouts,
+                            block_diffusion=self.cfg.block_diffusion,
+                            block_length=self.cfg.block_length,
+                        )
+                        loss, m = espo_loss(
+                            elbo_theta=elbo_theta,
+                            elbo_old=old_elbos[start:end],
+                            advantages=advantages[start:end],
+                            seq_len=self.cfg.gen_length,
+                            clip_eps=self.cfg.clip_eps,
+                            elbo_ref=ref_elbos[start:end] if ref_elbos is not None else None,
+                            beta=self.cfg.beta,
+                            kl_estimator=self.cfg.kl_estimator,
+                        )
+                        weight = (end - start) / float(total_rollouts)
+                        (loss * weight).backward()
+                        for k in agg_metrics:
+                            agg_metrics[k] += m[k] * (weight / float(self.cfg.num_iterations))
+
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        [p for p in self.model.parameters() if p.requires_grad],
+                        self.cfg.max_grad_norm,
+                    )
+                    grad_norm_val = float(grad_norm)
+                    self.optimizer.step()
+
+                elapsed = time.time() - step_start
+                peak_vram_gb = (
+                    round(torch.cuda.max_memory_allocated(self.device) / (1024**3), 2)
+                    if self.device.type == "cuda"
+                    else 0.0
+                )
+                record = {
+                    "step": step,
+                    "reward": float(rewards.mean().item()),
+                    "reward_std": float(rewards.std(unbiased=False).item()),
+                    "accuracy": correct_count / float(total_rollouts),
+                    "loss": agg_metrics["loss"],
+                    "policy_loss": agg_metrics["policy_loss"],
+                    "kl": agg_metrics["kl"],
+                    "clip_frac": agg_metrics["clip_frac"],
+                    "grad_norm": grad_norm_val,
+                    "peak_vram_gb": peak_vram_gb,
+                    "elapsed_s": round(elapsed, 2),
+                }
+                with open(metrics_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(record) + "\n")
+
+                if wandb_run is not None:
+                    wandb_run.log({k: v for k, v in record.items() if k != "step"}, step=step)
+
+                if val_dataset and self.cfg.eval_every > 0 and step % self.cfg.eval_every == 0:
+                    self._run_validation(step, val_dataset, wandb_run=wandb_run)
+
+                pbar.set_postfix(
+                    rew=f"{record['reward']:.3f}",
+                    acc=f"{record['accuracy']:.3f}",
+                    kl=f"{record['kl']:.4f}",
+                    vram=f"{peak_vram_gb:.1f}G",
+                    t=f"{elapsed:.1f}s",
+                )
+
+                if self.cfg.save_every > 0 and step % self.cfg.save_every == 0:
+                    self._save_checkpoint(step)
+
+            self._save_checkpoint(self.cfg.total_steps)
+        finally:
+            if wandb_run is not None:
+                wandb_run.finish()

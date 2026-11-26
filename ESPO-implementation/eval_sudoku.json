@@ -1,0 +1,21 @@
+{
+  "model": "dllm-hub/Qwen3-0.6B-diffusion-mdlm-v0.1",
+  "adapter_path": null,
+  "task": "sudoku",
+  "results": [
+    {
+      "gen_length": 64,
+      "diffusion_steps": 32,
+      "num_samples": 100,
+      "accuracy": 0.0,
+      "mean_reward": 0.0954
+    },
+    {
+      "gen_length": 128,
+      "diffusion_steps": 64,
+      "num_samples": 100,
+      "accuracy": 0.0,
+      "mean_reward": 0.0279
+    }
+  ]
+}
