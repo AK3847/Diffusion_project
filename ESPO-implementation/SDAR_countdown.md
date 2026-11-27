@@ -2,7 +2,9 @@
 
 **Result:** test accuracy on the paper's 256-problem Countdown set went from **5.9% → 48.8%** (15 → 125 problems) after 500 ESPO steps, in **6.8 GPU-hours on one RTX 5090**. Accuracy was still rising at the end of training.
 
-Raw logs: [`results/countdown_sdar_l2/`](results/countdown_sdar_l2/) (`metrics.jsonl`, `eval_history.jsonl`, `config.json`, `base_eval.json`).
+- **LoRA adapter (step 500):** [okabdul/SDAR_countdown/step_500](https://huggingface.co/okabdul/SDAR_countdown/tree/main/step_500) on Hugging Face. Load it on top of `JetLM/SDAR-1.7B-Chat`.
+- **Training curves:** W&B run [`countdown_sdar_l2`](https://forge.coreweave.com/wandb/okabdulK/espo/runs/ttdrcw05) (project [`espo`](https://forge.coreweave.com/wandb/okabdulK/espo))
+- **Raw logs:** [`results/countdown_sdar_l2/`](results/countdown_sdar_l2/) (`metrics.jsonl`, `eval_history.jsonl`, `config.json`, `base_eval.json`)
 
 ## Setup
 
