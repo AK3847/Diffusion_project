@@ -183,16 +183,42 @@ def _build_4d_causal_pad_mask(
     seq_len: int,
     dtype: torch.dtype,
     device: torch.device,
+    block_length: int = 1,
 ) -> torch.Tensor:
-    """Build a 4D causal + padding mask [B, 1, seq_len, seq_len] for prompt prefill."""
+    """Build a 4D block-causal + padding mask [B, 1, seq_len, seq_len] for prompt prefill.
+
+    Query i may attend key j iff block(i) >= block(j), with block(p) = p // block_length.
+    block_length=1 is plain causal attention. SDAR is trained with block-causal attention
+    over the whole sequence (prompt included), so the prompt uses the same block grid.
+    """
     neg_inf = torch.finfo(dtype).min
-    causal = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device))
+    blk = torch.arange(seq_len, device=device) // max(1, block_length)
+    causal = blk.unsqueeze(1) >= blk.unsqueeze(0)
     if attn_mask_2d is not None:
         valid_kv = attn_mask_2d[:, :seq_len].bool()[:, None, None, :]
         allow = causal[None, None, :, :] & valid_kv
     else:
         allow = causal[None, None, :, :]
     return torch.where(allow, torch.zeros((), dtype=dtype, device=device), torch.tensor(neg_inf, dtype=dtype, device=device))
+
+
+def get_stop_token_ids(tokenizer) -> list[int]:
+    """Token ids that end a completion: eos plus chat end-of-turn (e.g. <|im_end|> for Qwen/SDAR).
+
+    The first id is the one used to pad a finished row.
+    """
+    ids: list[int] = []
+    if getattr(tokenizer, "eos_token_id", None) is not None:
+        ids.append(int(tokenizer.eos_token_id))
+    for tok in ("<|im_end|>", "<|eot_id|>"):
+        try:
+            tid = tokenizer.convert_tokens_to_ids(tok)
+        except Exception:
+            continue
+        unk = getattr(tokenizer, "unk_token_id", None)
+        if isinstance(tid, int) and tid >= 0 and tid != unk and tid not in ids:
+            ids.append(tid)
+    return ids
 
 
 def _build_block_diffusion_elbo_mask(
@@ -202,19 +228,20 @@ def _build_block_diffusion_elbo_mask(
     block_length: int,
     dtype: torch.dtype,
     device: torch.device,
+    prompt_block_length: int = 1,
 ) -> torch.Tensor:
     """Build 4D block-diffusion attention mask for [clean_prompt, clean_comp, noisy_comp].
 
-    - Clean prompt attends causally to valid prompt tokens.
+    - Clean prompt attends block-causally (prompt_block_length=1: causally) to valid prompt tokens.
     - Clean completion block b attends to valid prompt + clean blocks <= b.
     - Noisy completion block b attends to valid prompt + clean blocks < b + noisy block b (no leakage).
     """
     total = prompt_len + 2 * comp_len
     allow = torch.zeros((total, total), dtype=torch.bool, device=device)
 
-    # 1. Clean prompt: causal
-    p_idx = torch.arange(prompt_len, device=device)
-    allow[:prompt_len, :prompt_len] = p_idx.unsqueeze(1) >= p_idx.unsqueeze(0)
+    # 1. Clean prompt: block-causal on the absolute block grid (causal if prompt_block_length=1)
+    p_blk = torch.arange(prompt_len, device=device) // max(1, prompt_block_length)
+    allow[:prompt_len, :prompt_len] = p_blk.unsqueeze(1) >= p_blk.unsqueeze(0)
 
     # 2. Clean completion: attends to prompt + clean completion blocks <= b_q
     c_blocks = torch.arange(comp_len, device=device) // block_length
@@ -267,9 +294,13 @@ def generate(
     use_prefix_cache: bool = False,
     confidence_threshold: Optional[float] = None,
     block_diffusion: bool = False,
-    eos_token_id: Optional[int] = None,
+    eos_token_id: Optional[int | Sequence[int]] = None,
 ) -> torch.Tensor:
-    """Semi-autoregressive masked diffusion decoding with Fast-dLLM v1 and block-diffusion support."""
+    """Semi-autoregressive masked diffusion decoding with Fast-dLLM v1 and block-diffusion support.
+
+    eos_token_id: one id or a list of stop ids (block-diffusion only). A row stops as soon as
+    a finished block contains any of them; its remaining positions are filled with the first id.
+    """
     if gen_length % block_length != 0:
         raise ValueError(f"gen_length ({gen_length}) must be divisible by block_length ({block_length}).")
 
@@ -292,11 +323,17 @@ def generate(
         (bd_active or use_prefix_cache) and backbone is not None and lm_head is not None and not shift_logits
     )
 
+    stop_ids = None
+    if eos_token_id is not None:
+        ids = [eos_token_id] if isinstance(eos_token_id, int) else list(eos_token_id)
+        if ids:
+            stop_ids = torch.tensor(ids, dtype=torch.long, device=device)
+
     past_key_values = None
     if prefix_cache_active:
         model_dtype = next(backbone.parameters()).dtype
         prompt_4d = (
-            _build_4d_causal_pad_mask(full_attn_mask, prompt_len, model_dtype, device)
+            _build_4d_causal_pad_mask(full_attn_mask, prompt_len, model_dtype, device, block_length=block_length)
             if bd_active
             else _build_4d_pad_mask(full_attn_mask, prompt_len, prompt_len, model_dtype, device)
         )
@@ -393,10 +430,13 @@ def generate(
             block_x = x[:, start_idx:end_idx]
             block_x[transfer_index] = x0[transfer_index]
 
-        if bd_active and eos_token_id is not None:
-            if (x[:, prompt_len:end_idx] == eos_token_id).any(dim=1).all():
-                if end_idx < total_len:
-                    x[:, end_idx:] = eos_token_id
+        if bd_active and stop_ids is not None and end_idx < total_len:
+            # Block diffusion is left-to-right across blocks, so a row is finished once it has
+            # emitted a stop token. Pad its remaining blocks instead of generating past the stop.
+            done = torch.isin(x[:, prompt_len:end_idx], stop_ids).any(dim=1)
+            if done.any():
+                x[done, end_idx:] = stop_ids[0]
+            if bool(done.all()):
                 break
 
         if prefix_cache_active and block_idx < num_blocks - 1:
@@ -487,7 +527,8 @@ def _masked_completion_logits(
                 dim=0,
             ).unsqueeze(0)
             mask_4d = _build_block_diffusion_elbo_mask(
-                attention_mask, prompt_len, comp_len, block_length, model_dtype, device
+                attention_mask, prompt_len, comp_len, block_length, model_dtype, device,
+                prompt_block_length=block_length,
             )
             hidden = backbone(
                 combined,

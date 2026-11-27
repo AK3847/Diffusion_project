@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 
 from espo.diffusion import (
+    _build_4d_causal_pad_mask,
     _build_block_diffusion_elbo_mask,
     estimate_elbo,
     forward_process,
@@ -14,6 +15,7 @@ from espo.loss import compute_kl, espo_loss
 from espo.tasks import (
     generate_countdown_samples,
     generate_sudoku_samples,
+    load_task,
     score_completion,
 )
 
@@ -253,20 +255,102 @@ def test_countdown_generator_and_scorer():
     nums = [12, 5, 3]
     meta = {"nums": nums, "target": 57}
 
+    # ESPO reward: 1.0 correct, 0.1 any <answer> tag that is wrong/invalid, 0.0 no tag.
     rew_ok, ok = score_completion("countdown", "<answer>12 * 5 - 3</answer>", meta)
     assert rew_ok == 1.0 and ok is True
 
+    rew_ok_nl, ok_nl = score_completion("countdown", "<reasoning>..</reasoning>\n<answer>\n(12*5)-3\n</answer>", meta)
+    assert rew_ok_nl == 1.0 and ok_nl is True
+
     rew_fmt, ok_fmt = score_completion("countdown", "<answer>12 + 5 + 3</answer>", meta)
-    assert rew_fmt == pytest.approx(0.15) and ok_fmt is False
+    assert rew_fmt == pytest.approx(0.1) and ok_fmt is False
 
     rew_cheat, ok_cheat = score_completion("countdown", "<answer>57</answer>", meta)
-    assert rew_cheat == pytest.approx(0.05) and ok_cheat is False
+    assert rew_cheat == pytest.approx(0.1) and ok_cheat is False
 
     rew_unsafe, ok_unsafe = score_completion("countdown", "<answer>__import__('os')</answer>", meta)
-    assert rew_unsafe == pytest.approx(0.05) and ok_unsafe is False
+    assert rew_unsafe == pytest.approx(0.1) and ok_unsafe is False
+
+    rew_div0, ok_div0 = score_completion("countdown", "<answer>12 / (5 - 5) + 3</answer>", {"nums": [12, 5, 5, 3], "target": 1})
+    assert rew_div0 == pytest.approx(0.1) and ok_div0 is False
 
     rew_no_tag, ok_no_tag = score_completion("countdown", "57", meta)
     assert rew_no_tag == 0.0 and ok_no_tag is False
+
+
+def test_countdown_paper_test_set_and_prompt():
+    test = load_task("countdown", split="test")
+    assert len(test) == 256
+    first = test[0]
+    assert first.metadata == {"nums": [30, 100, 93], "target": 23}
+    content = first.prompt[0]["content"]
+    assert content.startswith("\nRespond in the following format:\n<reasoning>")
+    assert "Using only the numbers [30, 100, 93], create an arithmetic expression that evaluates to exactly 23." in content
+    assert len(load_task("countdown", split="test", num_samples=10)) == 10
+
+
+def test_block_causal_prompt_mask():
+    m = _build_4d_causal_pad_mask(None, seq_len=8, dtype=torch.float32, device=torch.device("cpu"), block_length=4)
+    allowed = (m == 0.0)[0, 0]
+    assert allowed[0, 3] and allowed[3, 0]          # bidirectional inside block 0
+    assert not allowed[3, 4] and allowed[4, 3]      # block 1 sees block 0, not vice versa
+    causal = _build_4d_causal_pad_mask(None, seq_len=4, dtype=torch.float32, device=torch.device("cpu"))
+    assert torch.equal((causal == 0.0)[0, 0], torch.tril(torch.ones(4, 4, dtype=torch.bool)))
+
+
+class _TinyBackbone(nn.Module):
+    """Stand-in for a Qwen3 backbone: per-token embedding, ignores attention (KV cache unused)."""
+
+    def __init__(self, vocab_size: int, hidden: int = 8):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, hidden)
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, past_key_values=None, use_cache=False):
+        class _Cache:
+            def crop(self, n):
+                pass
+
+        class _Out:
+            pass
+
+        out = _Out()
+        out.last_hidden_state = self.emb(input_ids)
+        out.past_key_values = past_key_values if past_key_values is not None else _Cache()
+        return out
+
+
+class _TinyBlockLM(nn.Module):
+    def __init__(self, vocab_size: int, stop_id: int):
+        super().__init__()
+        self.model = _TinyBackbone(vocab_size)
+        self.lm_head = nn.Linear(8, vocab_size)
+        with torch.no_grad():
+            self.lm_head.weight.zero_()
+            self.lm_head.bias.zero_()
+            self.lm_head.bias[stop_id] = 10.0  # always predicts the stop token
+
+
+def test_block_diffusion_per_row_stop_pads_remaining_blocks():
+    vocab, mask_id, stop_id, pad_id = 24, 23, 5, 7
+    model = _TinyBlockLM(vocab, stop_id)
+    prompt_ids = torch.randint(10, 20, (2, 4))
+    out = generate(
+        model,
+        prompt_ids=prompt_ids,
+        attention_mask=torch.ones_like(prompt_ids),
+        mask_id=mask_id,
+        gen_length=12,
+        steps=12,
+        block_length=4,
+        temperature=0.0,
+        confidence_threshold=0.9,
+        block_diffusion=True,
+        eos_token_id=[pad_id, stop_id],
+    )
+    comp = out[:, 4:]
+    assert (comp[:, :4] == stop_id).all()   # first block decoded
+    assert (comp[:, 4:] == pad_id).all()    # later blocks padded, never decoded
+    assert not (out == mask_id).any()
 
 
 def test_gsm8k_scorer():
@@ -288,7 +372,7 @@ def test_trainer_runs_base_eval_and_periodic_val(tmp_path):
         def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False, **kwargs):
             return msgs[0]["content"]
 
-        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=False):
+        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=False, **kwargs):
             ids = torch.ones((len(texts), 4), dtype=torch.long)
             return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
 

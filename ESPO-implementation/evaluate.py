@@ -8,6 +8,7 @@ import torch
 from tqdm import tqdm
 
 from espo import ESPOConfig, generate, load_mdlm
+from espo.diffusion import get_stop_token_ids
 from espo.tasks import load_task, score_completion
 
 
@@ -18,10 +19,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--adapter-path", type=str, default=None, help="Optional LoRA checkpoint directory.")
     p.add_argument("--block-diffusion", action="store_true", help="Enable block-diffusion generation (auto-enabled for SDAR models).")
     p.add_argument("--shift-logits", action="store_true", help="Set for Dream-style shifted logits.")
-    p.add_argument("--data-path", type=str, default=None, help="Optional CSV path (for sudoku).")
-    p.add_argument("--num-samples", type=int, default=200)
+    p.add_argument("--data-path", type=str, default=None, help="Optional test-set path (sudoku CSV or countdown jsonl).")
+    p.add_argument("--num-samples", type=int, default=None, help="Cap on test samples (default: full test split; 256 for countdown).")
     p.add_argument("--gen-lengths", type=int, nargs="+", default=[128, 256])
-    p.add_argument("--block-length", type=int, default=32)
+    p.add_argument("--block-length", type=int, default=None, help="Default: 4 for SDAR models, 32 otherwise.")
     p.add_argument("--steps-divisor", type=int, default=2, help="diffusion_steps = gen_length // divisor (2 for planning, 1 for gsm8k).")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--batch-size", type=int, default=4)
@@ -33,7 +34,9 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _format_batch(tokenizer, samples, device, enable_thinking: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def _format_batch(
+    tokenizer, samples, device, enable_thinking: bool, pad_multiple: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     texts = []
     for sample in samples:
         try:
@@ -57,6 +60,7 @@ def _format_batch(tokenizer, samples, device, enable_thinking: bool) -> tuple[to
         padding=True,
         padding_side="left",
         add_special_tokens=False,
+        pad_to_multiple_of=pad_multiple,
     )
     return encoded["input_ids"].to(device), encoded["attention_mask"].to(device)
 
@@ -86,7 +90,9 @@ def evaluate_length(
 
     for start in tqdm(range(0, len(samples), batch_size), desc=f"Eval {task_name} L={gen_length}"):
         batch = samples[start : start + batch_size]
-        prompt_ids, prompt_mask = _format_batch(tokenizer, batch, device, enable_thinking)
+        prompt_ids, prompt_mask = _format_batch(
+            tokenizer, batch, device, enable_thinking, pad_multiple=block_length if block_diffusion else None
+        )
         prompt_len = prompt_ids.shape[1]
 
         out = generate(
@@ -103,7 +109,7 @@ def evaluate_length(
             use_prefix_cache=use_prefix_cache,
             confidence_threshold=confidence_threshold,
             block_diffusion=block_diffusion,
-            eos_token_id=tokenizer.eos_token_id,
+            eos_token_id=get_stop_token_ids(tokenizer),
         )
         texts = tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
         for text, sample in zip(texts, batch):
@@ -145,6 +151,11 @@ def main() -> None:
         data_path=args.data_path,
     )
 
+    is_sdar = "sdar" in args.model.lower()
+    if args.block_length is None:
+        args.block_length = 4 if is_sdar else 32
+    print(f"Evaluating {len(samples)} {args.task} samples | block_length={args.block_length}")
+
     results = []
     for gen_len in args.gen_lengths:
         steps = max(1, gen_len // args.steps_divisor)
@@ -160,10 +171,10 @@ def main() -> None:
             temperature=args.temperature,
             batch_size=args.batch_size,
             shift_logits=args.shift_logits,
-            enable_thinking=args.enable_thinking or ("sdar" in args.model.lower()),
+            enable_thinking=args.enable_thinking or is_sdar,
             use_prefix_cache=not args.no_prefix_cache,
             confidence_threshold=args.confidence_threshold if (args.confidence_threshold and args.confidence_threshold > 0) else None,
-            block_diffusion=args.block_diffusion or ("sdar" in args.model.lower()),
+            block_diffusion=args.block_diffusion or is_sdar,
             device=device,
         )
         results.append(res)

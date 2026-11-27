@@ -20,13 +20,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--block-diffusion", action="store_true", help="Enable block-diffusion generation & ELBO (auto-enabled for SDAR models).")
     p.add_argument("--enable-thinking", action="store_true", help="Enable chat template thinking mode (auto-enabled for SDAR models).")
     p.add_argument("--shift-logits", action="store_true", help="Set for Dream-style shifted logits.")
-    p.add_argument("--data-path", type=str, default=None, help="Optional local CSV path (for sudoku).")
-    p.add_argument("--num-train-samples", type=int, default=2000)
+    p.add_argument("--data-path", type=str, default=None, help="Optional local test-set path (sudoku CSV / countdown jsonl).")
+    p.add_argument("--num-train-samples", type=int, default=None, help="Cap on training prompts (default: 2000 for sudoku, full dataset otherwise).")
 
     # Generation & RL
     p.add_argument("--gen-length", type=int, default=ESPOConfig.gen_length)
     p.add_argument("--diffusion-steps", type=int, default=ESPOConfig.diffusion_steps)
-    p.add_argument("--block-length", type=int, default=ESPOConfig.block_length)
+    p.add_argument("--block-length", type=int, default=None, help="Default: 4 for SDAR models (their training block size), else 32.")
     p.add_argument("--no-prefix-cache", action="store_true", help="Disable Fast-dLLM v1 PrefixCache.")
     p.add_argument("--confidence-threshold", type=float, default=ESPOConfig.confidence_threshold, help="Fast-dLLM v1 parallel threshold (<=0 to disable).")
     p.add_argument("--group-size", type=int, default=ESPOConfig.group_size)
@@ -43,6 +43,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gen-batch-size", type=int, default=ESPOConfig.gen_batch_size)
     p.add_argument("--micro-batch-size", type=int, default=ESPOConfig.micro_batch_size)
     p.add_argument("--lr", type=float, default=ESPOConfig.lr)
+    p.add_argument("--weight-decay", type=float, default=ESPOConfig.weight_decay)
+    p.add_argument("--max-grad-norm", type=float, default=ESPOConfig.max_grad_norm)
+    p.add_argument("--train-temperature", type=float, default=ESPOConfig.train_temperature)
     p.add_argument("--no-lora", action="store_true", help="Full parameter fine-tuning instead of LoRA.")
     p.add_argument("--lora-r", type=int, default=ESPOConfig.lora_r)
     p.add_argument("--lora-alpha", type=int, default=ESPOConfig.lora_alpha)
@@ -73,6 +76,7 @@ def main() -> None:
     output_dir = args.output_dir or os.path.join("runs", f"{args.task}_{args.kl_estimator}")
     eval_samples = args.eval_samples if (args.eval_samples and args.eval_samples > 0) else None
     is_sdar = "sdar" in args.model.lower()
+    block_length = args.block_length if args.block_length is not None else (4 if is_sdar else ESPOConfig.block_length)
     cfg = ESPOConfig(
         model_name=args.model,
         block_diffusion=args.block_diffusion or is_sdar,
@@ -84,7 +88,7 @@ def main() -> None:
         gradient_checkpointing=not args.no_grad_ckpt,
         gen_length=args.gen_length,
         diffusion_steps=args.diffusion_steps,
-        block_length=args.block_length,
+        block_length=block_length,
         use_prefix_cache=not args.no_prefix_cache,
         confidence_threshold=args.confidence_threshold if (args.confidence_threshold and args.confidence_threshold > 0) else None,
         group_size=args.group_size,
@@ -99,6 +103,9 @@ def main() -> None:
         gen_batch_size=args.gen_batch_size,
         micro_batch_size=args.micro_batch_size,
         lr=args.lr,
+        weight_decay=args.weight_decay,
+        max_grad_norm=args.max_grad_norm,
+        train_temperature=args.train_temperature,
         save_every=args.save_every,
         eval_every=args.eval_every,
         eval_samples=eval_samples,
@@ -117,7 +124,10 @@ def main() -> None:
         dtype = torch.bfloat16 if major >= 8 else torch.float16
     else:
         dtype = torch.float32
-    print(f"Loading {cfg.model_name} on {device} ({dtype}) | LoRA={cfg.use_lora} | KL={cfg.kl_estimator}")
+    print(
+        f"Loading {cfg.model_name} on {device} ({dtype}) | LoRA={cfg.use_lora} | KL={cfg.kl_estimator} | "
+        f"block_diffusion={cfg.block_diffusion} | block_length={cfg.block_length}"
+    )
 
     model, tokenizer, mask_id = load_mdlm(
         model_name=cfg.model_name,

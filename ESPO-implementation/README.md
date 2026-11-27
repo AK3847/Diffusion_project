@@ -40,6 +40,36 @@ Run unit tests:
 .\.venv\Scripts\pytest.exe -v tests/test_espo.py
 ```
 
+## Remote Linux GPU (SSH): Countdown with `JetLM/SDAR-1.7B-Chat`
+
+```bash
+# on the remote machine
+git clone https://github.com/AK3847/Diffusion_project.git   # no --recursive needed; data is bundled
+cd Diffusion_project/ESPO-implementation
+export HF_HOME=/path/to/big/disk/hf_cache                  # optional
+bash scripts/setup_remote.sh                                # uv venv + torch (cu128) + deps + unit tests
+# older driver?  TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124 bash scripts/setup_remote.sh
+
+tmux new -s espo                                            # survives SSH disconnects (Ctrl-b d to detach)
+bash scripts/eval_countdown_sdar.sh                         # base model on the 256-problem test set
+WANDB=1 bash scripts/run_countdown_sdar.sh                  # ESPO training (WANDB_API_KEY in .env or env)
+ADAPTER=runs/<run>/step_1000 bash scripts/eval_countdown_sdar.sh
+```
+
+All hyperparameters in `scripts/run_countdown_sdar.sh` are env-var overridable
+(`GPU=1 STEPS=500 MU=4 PROMPTS_PER_STEP=8 bash scripts/run_countdown_sdar.sh`). Logs go to
+`runs/<run>/train.log`, metrics to `metrics.jsonl` / `eval_history.jsonl`, LoRA adapters to `step_N/`.
+If memory is tight, lower `GEN_BATCH_SIZE`, `MICRO_BATCH_SIZE`, `EVAL_BATCH_SIZE`.
+
+**Countdown data = ESPO paper**: training prompts from `Jiayi-Pan/Countdown-Tasks-3to4` (train split,
+3-number problems), test on `data/countdown_cd3_test.jsonl` (256 problems, copied from
+`ESPO/dataset/`). Prompt text and reward (1.0 correct / 0.1 has `<answer>` / 0.0) match the ESPO repo.
+
+**SDAR specifics** (auto-enabled when the model name contains `sdar`): loaded as native
+`Qwen3ForCausalLM` (no `flash-attn` needed), block diffusion with block length 4 (SDAR's training
+block size), block-causal prompt attention with the prompt padded to a multiple of the block length,
+exact block KV cache, and per-row stopping at `<|endoftext|>` / `<|im_end|>`.
+
 ## Workflow: Base Eval -> ESPO Fine-Tuning -> Tuned Eval
 
 1. **Evaluate Base Model** (e.g., 4x4 Sudoku at lengths 64 and 128, or GSM8K at length 128):

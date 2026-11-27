@@ -12,7 +12,7 @@ import torch
 from tqdm import tqdm
 
 from .config import ESPOConfig
-from .diffusion import estimate_elbo, generate
+from .diffusion import estimate_elbo, generate, get_stop_token_ids
 from .loss import espo_loss
 from .tasks import TaskSample, score_completion
 
@@ -46,6 +46,7 @@ class ESPOTrainer:
         self.task_name = task_name
         self.cfg = config
         self.device = next(model.parameters()).device
+        self.stop_token_ids = get_stop_token_ids(tokenizer)
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.set_float32_matmul_precision("high")
@@ -94,12 +95,18 @@ class ESPOTrainer:
                 )
             texts.append(text)
 
+        tok_kwargs = {}
+        if self.cfg.block_diffusion:
+            # Align the prompt end to the block grid so every generated block is a full block,
+            # matching how SDAR-style models were trained (block-causal on absolute positions).
+            tok_kwargs["pad_to_multiple_of"] = self.cfg.block_length
         encoded = self.tokenizer(
             texts,
             return_tensors="pt",
             padding=True,
             padding_side="left",
             add_special_tokens=False,
+            **tok_kwargs,
         )
         return encoded["input_ids"].to(self.device), encoded["attention_mask"].to(self.device)
 
@@ -193,7 +200,7 @@ class ESPOTrainer:
                 use_prefix_cache=self.cfg.use_prefix_cache,
                 confidence_threshold=self.cfg.confidence_threshold,
                 block_diffusion=self.cfg.block_diffusion,
-                eos_token_id=self.tokenizer.eos_token_id,
+                eos_token_id=self.stop_token_ids,
             )
             decoded_chunk = self.tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
             for orig_idx, text in zip(idx_chunk, decoded_chunk):
@@ -337,7 +344,7 @@ class ESPOTrainer:
                         use_prefix_cache=self.cfg.use_prefix_cache,
                         confidence_threshold=self.cfg.confidence_threshold,
                         block_diffusion=self.cfg.block_diffusion,
-                        eos_token_id=self.tokenizer.eos_token_id,
+                        eos_token_id=self.stop_token_ids,
                     )
                     seqs_list.append(out)
                 full_seqs = torch.cat(seqs_list, dim=0)  # [N, prompt_len + gen_length]

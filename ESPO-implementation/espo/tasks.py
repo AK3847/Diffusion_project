@@ -2,7 +2,9 @@
 
 import ast
 import csv
+import json
 import operator
+import os
 import random
 import re
 from collections import Counter
@@ -36,21 +38,31 @@ Your step-by-step solving process
 
 Now, solve the following Sudoku puzzle: {puzzle}"""
 
+# Countdown prompt copied verbatim from the ESPO repo (ESPO/espo/data_utils.py and
+# ESPO/eval/data_utils.py): REASONING_SYSTEM_PROMPT + task text, as one user turn.
+REASONING_SYSTEM_PROMPT = """
+Respond in the following format:
+<reasoning>
+...
+</reasoning>
+<answer>
+...
+</answer>
+"""
+
 COUNTDOWN_PROMPT_TEMPLATE = (
-    "Respond in the following format:\n"
-    "<reasoning>\n"
-    "...\n"
-    "</reasoning>\n"
-    "<answer>\n"
-    "...\n"
-    "</answer>\n"
-    "Using only the numbers {nums}, create an arithmetic expression that evaluates to exactly {target}. "
-    "You must use all numbers from the list, and each number must be used exactly once. "
-    "You may use +, -, *, and / as needed. "
-    "After reasoning, put ONLY your final expression inside <answer></answer> tags "
-    "(no '=' sign and no target number).\n"
-    "Example for [2, 3, 4] -> 5:\n<answer>\n2*4-3\n</answer>"
+    "{system_prompt}\nUsing only the numbers {nums}, create an arithmetic expression that evaluates to "
+    "exactly {target}. You must use all numbers from the list, and each number must be used exactly once. "
+    "You may use the operations +, -, *, and / as needed. After reasoning, provide only your final "
+    "expression inside <answer></answer> tags without including an equals sign or the target number. "
+    "For example, if the numbers are [2, 3, 4] and the target is 5, a valid answer is: <answer>\n2*4-3\n</answer>"
 )
+
+# Countdown data used by the ESPO paper.
+COUNTDOWN_HF_DATASET = "Jiayi-Pan/Countdown-Tasks-3to4"  # training (3-number subset)
+COUNTDOWN_TEST_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "countdown_cd3_test.jsonl"
+)  # 256-problem test set, copied from ESPO/dataset/countdown_cd3_test.jsonl
 
 
 @dataclass
@@ -203,15 +215,43 @@ def safe_eval_countdown(expr: str, allowed_numbers: list[int]) -> Optional[float
 
 
 def _make_countdown_sample(nums: list[int], target: int) -> TaskSample:
+    nums = [int(n) for n in nums]
     return TaskSample(
         prompt=[
             {
                 "role": "user",
-                "content": COUNTDOWN_PROMPT_TEMPLATE.format(nums=nums, target=target),
+                "content": COUNTDOWN_PROMPT_TEMPLATE.format(
+                    system_prompt=REASONING_SYSTEM_PROMPT, nums=nums, target=int(target)
+                ),
             }
         ],
-        metadata={"nums": [int(n) for n in nums], "target": int(target)},
+        metadata={"nums": nums, "target": int(target)},
     )
+
+
+def load_countdown_train(num_samples: Optional[int] = None, seed: int = 42) -> list[TaskSample]:
+    """ESPO training set: Jiayi-Pan/Countdown-Tasks-3to4 (train split), 3-number problems only."""
+    from datasets import load_dataset
+
+    ds = load_dataset(COUNTDOWN_HF_DATASET, split="train")
+    ds = ds.filter(lambda x: len(x["nums"]) == 3)
+    if num_samples is not None:
+        ds = ds.shuffle(seed=seed).select(range(min(num_samples, len(ds))))
+    return [_make_countdown_sample(row["nums"], row["target"]) for row in ds]
+
+
+def load_countdown_test(path: Optional[str] = None, num_samples: Optional[int] = None) -> list[TaskSample]:
+    """ESPO test set: 256 3-number problems ({"input": "a,b,c", "output": "target"} per line)."""
+    path = path or COUNTDOWN_TEST_PATH
+    samples: list[TaskSample] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            nums = [int(n) for n in row["input"].split(",")]
+            samples.append(_make_countdown_sample(nums, int(row["output"])))
+    return samples[:num_samples] if num_samples is not None else samples
 
 
 def generate_countdown_samples(num_samples: int, seed: int = 42) -> list[TaskSample]:
@@ -233,19 +273,20 @@ def generate_countdown_samples(num_samples: int, seed: int = 42) -> list[TaskSam
 
 
 def score_countdown(completion: str, metadata: dict[str, Any]) -> tuple[float, bool]:
-    """Score Countdown completion: 1.0 exact, 0.15 valid nums expr, 0.05 <answer> tag, else 0.0."""
+    """ESPO's Countdown reward (ESPO/espo/rewards.py::compute_score).
+
+    1.0 if the expression uses each number exactly once and hits the target,
+    0.1 (format score) if an <answer> tag exists but the expression is invalid or wrong,
+    0.0 if there is no <answer> tag.
+    """
     raw = extract_answer_tag(completion)
     if raw is None:
         return 0.0, False
 
-    expr = raw.strip().splitlines()[-1].strip() if raw.strip() else ""
-    val = safe_eval_countdown(expr, metadata["nums"])
-    if val is None:
-        return 0.05, False
-
-    if abs(val - float(metadata["target"])) < 1e-5:
+    val = safe_eval_countdown(raw.strip(), metadata["nums"])
+    if val is not None and abs(val - float(metadata["target"])) < 1e-5:
         return 1.0, True
-    return 0.15, False
+    return 0.1, False
 
 
 # ---------------------------------------------------------------------------
@@ -323,24 +364,9 @@ def load_task(
         return generate_sudoku_samples(count, seed=offset_seed)
 
     if name == "countdown":
-        try:
-            from datasets import load_dataset
-
-            ds = load_dataset("Jiayi-Pan/Countdown-Tasks-3to4", split="train")
-            ds = ds.filter(lambda x: len(x["nums"]) == 3)
-            ds = ds.shuffle(seed=seed)
-            if split == "train":
-                total = num_samples if num_samples is not None else 2000
-                subset = ds.select(range(min(total, len(ds))))
-            else:
-                total = num_samples if num_samples is not None else 200
-                start = max(0, len(ds) - total)
-                subset = ds.select(range(start, len(ds)))
-            return [_make_countdown_sample(row["nums"], row["target"]) for row in subset]
-        except Exception:
-            count = num_samples if num_samples is not None else (2000 if split == "train" else 200)
-            offset_seed = seed if split == "train" else seed + 100_000
-            return generate_countdown_samples(count, seed=offset_seed)
+        if split == "train":
+            return load_countdown_train(num_samples=num_samples, seed=seed)
+        return load_countdown_test(path=data_path, num_samples=num_samples)
 
     if name == "gsm8k":
         from datasets import load_dataset
