@@ -47,6 +47,11 @@ class ESPOConfig:
     num_iterations: int = 2  # mu: policy updates per rollout batch
     num_mc: int = 1  # M: Monte Carlo samples (coupled=True covers 100% of tokens)
     coupled_sampling: bool = True
+    # L2: reuse the same ELBO masks across the mu updates of a rollout batch, so old-policy and
+    # reference ELBOs are computed once per batch instead of once per update (approximation).
+    share_masks: bool = False
+    # Middle ground: refresh masks every N updates (overrides share_masks when > 0; 1 = paper).
+    mask_refresh_every: int = 0
     clip_eps: float = 0.2
     beta: float = 0.01
     kl_estimator: str = "k2"

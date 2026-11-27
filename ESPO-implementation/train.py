@@ -54,6 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-iterations", type=int, default=ESPOConfig.num_iterations, help="mu: policy updates per rollout batch.")
     p.add_argument("--num-mc", type=int, default=ESPOConfig.num_mc, help="M: Monte Carlo mask samples per ELBO.")
     p.add_argument("--coupled", action=BOOL, default=ESPOConfig.coupled_sampling, help="Coupled complementary masking.")
+    p.add_argument("--share-masks", action=BOOL, default=ESPOConfig.share_masks, help="L2: same ELBO masks for all mu updates of a batch (old/ref ELBOs computed once).")
+    p.add_argument("--mask-refresh-every", type=int, default=ESPOConfig.mask_refresh_every, help="Refresh masks every N updates (>0 overrides --share-masks; 1 = fresh every update).")
     p.add_argument("--kl-estimator", type=str, default=ESPOConfig.kl_estimator, choices=["k1", "k2", "k3"])
     p.add_argument("--beta", type=float, default=ESPOConfig.beta)
     p.add_argument("--clip-eps", type=float, default=ESPOConfig.clip_eps)
@@ -193,6 +195,8 @@ def main() -> None:
         num_iterations=args.num_iterations,
         num_mc=args.num_mc,
         coupled_sampling=args.coupled,
+        share_masks=args.share_masks,
+        mask_refresh_every=args.mask_refresh_every,
         kl_estimator=args.kl_estimator,
         beta=args.beta,
         clip_eps=args.clip_eps,
@@ -223,7 +227,8 @@ def main() -> None:
         dtype = torch.float32
     print(
         f"Loading {cfg.model_name} on {device} ({dtype}) | LoRA={cfg.use_lora} | KL={cfg.kl_estimator} | "
-        f"block_diffusion={cfg.block_diffusion} | block_length={cfg.block_length} | mu={cfg.num_iterations} | M={cfg.num_mc}"
+        f"block_diffusion={cfg.block_diffusion} | block_length={cfg.block_length} | mu={cfg.num_iterations} | M={cfg.num_mc} | "
+        f"share_masks={cfg.share_masks} | mask_refresh_every={cfg.mask_refresh_every}"
     )
 
     model, tokenizer, mask_id = load_mdlm(

@@ -1,5 +1,7 @@
 """Unit tests for ESPO core math, masking, ELBO estimation, and task verifiers."""
 
+import json
+
 import pytest
 import torch
 import torch.nn as nn
@@ -429,3 +431,73 @@ def test_trainer_runs_base_eval_and_periodic_val(tmp_path):
     history = [json.loads(line) for line in history_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [row["step"] for row in history] == [0, 1]
     assert history[1]["val_accuracy_delta"] == pytest.approx(0.0)
+
+
+def _run_trainer_counting_elbo(tmp_path, monkeypatch, **cfg_overrides):
+    """Run one ESPO step with a mock model and record every estimate_elbo call."""
+    import espo.trainer as trainer_mod
+    from espo.config import ESPOConfig
+    from espo.tasks import TaskSample
+    from espo.trainer import ESPOTrainer
+
+    calls = []
+    real = trainer_mod.estimate_elbo
+
+    def counting(model, *args, **kwargs):
+        calls.append({"grad": torch.is_grad_enabled(), "seeds": tuple(kwargs["seeds"])})
+        return real(model, *args, **kwargs)
+
+    monkeypatch.setattr(trainer_mod, "estimate_elbo", counting)
+
+    class _Tok:
+        eos_token_id = 0
+
+        def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False, **kwargs):
+            return msgs[0]["content"]
+
+        def __call__(self, texts, **kwargs):
+            ids = torch.ones((len(texts), 4), dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+        def batch_decode(self, ids, skip_special_tokens=True):
+            # Different rewards within the group so the update is not skipped.
+            return ["\\boxed{42}" if i % 2 == 0 else "\\boxed{0}" for i in range(ids.shape[0])]
+
+        def save_pretrained(self, path):
+            pass
+
+    class _Model(_DummyMDLM):
+        def save_pretrained(self, path):
+            pass
+
+    base = dict(
+        use_lora=False, beta=0.01, gen_length=4, diffusion_steps=2, block_length=4,
+        prompts_per_step=1, group_size=2, gen_batch_size=2, micro_batch_size=2,
+        num_iterations=4, num_mc=1, total_steps=1, save_every=0, eval_every=0,
+        output_dir=str(tmp_path),
+    )
+    base.update(cfg_overrides)
+    trainer = ESPOTrainer(model=_Model(vocab_size=24), tokenizer=_Tok(), mask_token_id=23, task_name="gsm8k", config=ESPOConfig(**base))
+    trainer.train([TaskSample(prompt=[{"role": "user", "content": "q"}], metadata={"answer": "42"})])
+    return calls
+
+
+def test_share_masks_computes_old_and_ref_once(tmp_path, monkeypatch):
+    # Fresh masks (paper): old ELBO for updates 1..3 + ref ELBO for 4 updates = 7 no-grad passes.
+    fresh = _run_trainer_counting_elbo(tmp_path / "fresh", monkeypatch)
+    assert sum(not c["grad"] for c in fresh) == 3 + 4
+    assert len({c["seeds"] for c in fresh if c["grad"]}) == 4
+
+    # L2: old ELBO free (reused from update 0), ref ELBO once; all updates share one mask set.
+    shared = _run_trainer_counting_elbo(tmp_path / "shared", monkeypatch, share_masks=True)
+    assert sum(not c["grad"] for c in shared) == 1
+    assert len({c["seeds"] for c in shared}) == 1
+    assert sum(c["grad"] for c in shared) == 4
+
+    # Middle ground: refresh every 2 updates -> 2 mask groups: old for group 1, ref for both.
+    mid = _run_trainer_counting_elbo(tmp_path / "mid", monkeypatch, mask_refresh_every=2)
+    assert sum(not c["grad"] for c in mid) == 1 + 2
+    assert len({c["seeds"] for c in mid if c["grad"]}) == 2
+
+    metrics = [json.loads(l) for l in (tmp_path / "shared" / "metrics.jsonl").read_text().splitlines()]
+    assert {"time_gen_s", "time_precompute_s", "time_update_s"} <= metrics[0].keys()

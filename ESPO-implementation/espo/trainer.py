@@ -77,6 +77,17 @@ class ESPOTrainer:
         else:
             self.ref_model = None
 
+    def _sync(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def _mask_refresh_every(self) -> int:
+        """Consecutive policy updates that share one set of ELBO masks (1 = fresh masks every update)."""
+        mu = max(1, self.cfg.num_iterations)
+        if self.cfg.mask_refresh_every and self.cfg.mask_refresh_every > 0:
+            return min(int(self.cfg.mask_refresh_every), mu)
+        return mu if self.cfg.share_masks else 1
+
     def _format_prompts(self, samples: list[TaskSample]) -> tuple[torch.Tensor, torch.Tensor]:
         texts: list[str] = []
         for sample in samples:
@@ -367,72 +378,88 @@ class ESPOTrainer:
                 grouped = rewards.view(num_prompts, group_size)
                 advantages = (grouped - grouped.mean(dim=1, keepdim=True)).reshape(-1)
 
-                # 3. Pre-sample MC mask seeds (num_iterations x num_mc) for antithetic sharing
+                # 3. Pre-sample MC mask seeds. Updates are split into mask groups of
+                #    `refresh` consecutive updates that share the same masks:
+                #    refresh=1 -> fresh masks every update (paper); refresh=mu -> L2 (one set per batch).
                 agg_metrics = {"loss": 0.0, "policy_loss": 0.0, "kl": 0.0, "clip_frac": 0.0}
                 grad_norm_val = 0.0
+                self._sync()
+                t_gen = time.time() - step_start
+                t_precompute = 0.0
+                t_update = 0.0
 
                 skip_update = float(advantages.abs().max().item()) < 1e-8 and self.cfg.beta == 0.0
                 if not skip_update:
-                    iter_seeds = [
+                    mu = self.cfg.num_iterations
+                    refresh = self._mask_refresh_every()
+                    num_groups = (mu + refresh - 1) // refresh
+                    group_seeds = [
                         [rng.randint(0, 2**31 - 1) for _ in range(self.cfg.num_mc)]
-                        for _ in range(self.cfg.num_iterations)
+                        for _ in range(num_groups)
                     ]
 
-                    # 4. Precompute old-policy (itr >= 1) & reference-policy ELBOs (no grad)
-                    # Note: on itr_idx == 0, theta == theta_old so old_elbo == elbo_theta.detach().
-                    old_elbos_per_iter: list[Optional[torch.Tensor]] = []
-                    ref_elbos_per_iter: list[Optional[torch.Tensor]] = []
-                    need_old_precompute = self.cfg.num_iterations > 1
-                    need_ref_precompute = self.cfg.beta > 0.0
-                    if need_old_precompute or need_ref_precompute:
-                        with torch.no_grad():
-                            for itr_idx, seeds in enumerate(iter_seeds):
-                                old_chunks = []
-                                ref_chunks = []
-                                compute_old = itr_idx > 0
-                                if compute_old or need_ref_precompute:
-                                    for start in range(0, total_rollouts, gen_bs):
-                                        end = min(start + gen_bs, total_rollouts)
-                                        if compute_old:
-                                            old_chunks.append(
-                                                estimate_elbo(
-                                                    self.model,
-                                                    full_seqs[start:end],
-                                                    prompt_len,
-                                                    self.mask_token_id,
-                                                    seeds=seeds,
-                                                    coupled=self.cfg.coupled_sampling,
-                                                    shift_logits=self.cfg.shift_logits,
-                                                    attention_mask=full_attn[start:end],
-                                                    row_offset=start,
-                                                    total_batch=total_rollouts,
-                                                    block_diffusion=self.cfg.block_diffusion,
-                                                    block_length=self.cfg.block_length,
-                                                )
-                                            )
-                                        if need_ref_precompute:
-                                            ref_chunks.append(
-                                                self._compute_ref_elbo(
-                                                    full_seqs[start:end],
-                                                    prompt_len,
-                                                    seeds=seeds,
-                                                    attn_mask=full_attn[start:end],
-                                                    row_offset=start,
-                                                    total_batch=total_rollouts,
-                                                )
-                                            )
-                                old_elbos_per_iter.append(torch.cat(old_chunks, dim=0) if compute_old else None)
-                                ref_elbos_per_iter.append(torch.cat(ref_chunks, dim=0) if need_ref_precompute else None)
-                    else:
-                        old_elbos_per_iter = [None] * self.cfg.num_iterations
-                        ref_elbos_per_iter = [None] * self.cfg.num_iterations
+                    # 4. Precompute no-grad ELBOs, once per mask group:
+                    #    - reference policy, for every group (if beta > 0);
+                    #    - old policy (theta at rollout time), for groups >= 1 only. Group 0's old
+                    #      ELBO is free: at update 0 theta == theta_old, so it is elbo_theta.detach()
+                    #      from the first update's own forward pass (L1), reused by later updates
+                    #      of group 0 when masks are shared (L2).
+                    t0 = time.time()
+                    old_by_group: dict[int, torch.Tensor] = {}
+                    ref_by_group: dict[int, torch.Tensor] = {}
+                    need_ref = self.cfg.beta > 0.0
+                    with torch.no_grad():
+                        for g, seeds in enumerate(group_seeds):
+                            compute_old = g > 0
+                            if not (compute_old or need_ref):
+                                continue
+                            old_chunks, ref_chunks = [], []
+                            for start in range(0, total_rollouts, gen_bs):
+                                end = min(start + gen_bs, total_rollouts)
+                                if compute_old:
+                                    old_chunks.append(
+                                        estimate_elbo(
+                                            self.model,
+                                            full_seqs[start:end],
+                                            prompt_len,
+                                            self.mask_token_id,
+                                            seeds=seeds,
+                                            coupled=self.cfg.coupled_sampling,
+                                            shift_logits=self.cfg.shift_logits,
+                                            attention_mask=full_attn[start:end],
+                                            row_offset=start,
+                                            total_batch=total_rollouts,
+                                            block_diffusion=self.cfg.block_diffusion,
+                                            block_length=self.cfg.block_length,
+                                        )
+                                    )
+                                if need_ref:
+                                    ref_chunks.append(
+                                        self._compute_ref_elbo(
+                                            full_seqs[start:end],
+                                            prompt_len,
+                                            seeds=seeds,
+                                            attn_mask=full_attn[start:end],
+                                            row_offset=start,
+                                            total_batch=total_rollouts,
+                                        )
+                                    )
+                            if compute_old:
+                                old_by_group[g] = torch.cat(old_chunks, dim=0)
+                            if need_ref:
+                                ref_by_group[g] = torch.cat(ref_chunks, dim=0)
+                    self._sync()
+                    t_precompute = time.time() - t0
 
                     # 5. Policy update iterations (mu steps reusing rollouts)
+                    t0 = time.time()
                     self.model.train()
-                    for itr_idx in range(self.cfg.num_iterations):
-                        seeds = iter_seeds[itr_idx]
-                        old_elbos = old_elbos_per_iter[itr_idx]
-                        ref_elbos = ref_elbos_per_iter[itr_idx]
+                    for itr_idx in range(mu):
+                        g = itr_idx // refresh
+                        seeds = group_seeds[g]
+                        old_elbos = old_by_group.get(g)  # None only at update 0 (group 0)
+                        ref_elbos = ref_by_group.get(g)
+                        theta_chunks: list[torch.Tensor] = []
 
                         self.optimizer.zero_grad(set_to_none=True)
                         for start in range(0, total_rollouts, micro_bs):
@@ -451,9 +478,14 @@ class ESPOTrainer:
                                 block_diffusion=self.cfg.block_diffusion,
                                 block_length=self.cfg.block_length,
                             )
+                            if old_elbos is None:
+                                elbo_old_chunk = elbo_theta.detach()
+                                theta_chunks.append(elbo_old_chunk)
+                            else:
+                                elbo_old_chunk = old_elbos[start:end]
                             loss, m = espo_loss(
                                 elbo_theta=elbo_theta,
-                                elbo_old=old_elbos[start:end] if old_elbos is not None else elbo_theta.detach(),
+                                elbo_old=elbo_old_chunk,
                                 advantages=advantages[start:end],
                                 seq_len=self.cfg.gen_length,
                                 clip_eps=self.cfg.clip_eps,
@@ -464,7 +496,11 @@ class ESPOTrainer:
                             weight = (end - start) / float(total_rollouts)
                             self.scaler.scale(loss * weight).backward()
                             for k in agg_metrics:
-                                agg_metrics[k] += m[k] * (weight / float(self.cfg.num_iterations))
+                                agg_metrics[k] += m[k] * (weight / float(mu))
+
+                        if old_elbos is None:
+                            # theta_old ELBO on group-0 masks, from before any optimizer step.
+                            old_by_group[g] = torch.cat(theta_chunks, dim=0)
 
                         self.scaler.unscale_(self.optimizer)
                         grad_norm = torch.nn.utils.clip_grad_norm_(
@@ -474,6 +510,8 @@ class ESPOTrainer:
                         grad_norm_val = float(grad_norm)
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
+                    self._sync()
+                    t_update = time.time() - t0
 
                 elapsed = time.time() - step_start
                 peak_vram_gb = (
@@ -492,6 +530,9 @@ class ESPOTrainer:
                     "clip_frac": agg_metrics["clip_frac"],
                     "grad_norm": grad_norm_val,
                     "peak_vram_gb": peak_vram_gb,
+                    "time_gen_s": round(t_gen, 2),
+                    "time_precompute_s": round(t_precompute, 2),
+                    "time_update_s": round(t_update, 2),
                     "elapsed_s": round(elapsed, 2),
                 }
                 with open(metrics_path, "a", encoding="utf-8") as f:

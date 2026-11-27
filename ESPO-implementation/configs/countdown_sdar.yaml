@@ -25,6 +25,9 @@ group_size: 6              # completions per prompt; paper: 6
 num_iterations: 2          # mu, policy updates per rollout batch; paper: 8 (~2.7x slower per step)
 num_mc: 1                  # M, mask samples per ELBO; paper: 2 (Fig. 4: ~no difference on Countdown)
 coupled: true              # complementary masks (scores every token once per sample)
+share_masks: false         # L2 (notes 01): same masks for all mu updates -> old ELBO free, ref ELBO once per batch.
+                           #   Approximation (paper draws fresh masks per update); ablate against false.
+mask_refresh_every: 0      # >0: refresh masks every N updates instead (overrides share_masks; 1 = paper)
 kl_estimator: k2
 beta: 3.0e-3               # paper: 3e-3 for Countdown
 clip_eps: 0.2              # paper's Countdown script passes --epsilon 0 (ratio clipped to exactly 1)
