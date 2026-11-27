@@ -71,8 +71,34 @@ This part is deliberately long. ESPO's design choices only make sense once you k
   \item the exact reverse process, and the surprising fact that the network only has to predict hidden tokens from visible ones, with no notion of time (Section~\ref{sec:reverse});
   \item deriving the training loss (the ELBO) from that reverse process, with a worked example (Section~\ref{sec:training});
   \item the network itself, LLaDA-8B (Section~\ref{sec:network});
-  \item generation in detail: parallel decoding, remasking rules, blocks, temperature, and what distribution the sampler really draws from (Section~\ref{sec:sampling}).
+  \item generation in detail: parallel decoding, remasking rules, blocks, temperature, and what distribution the sampler really draws from (Section~\ref{sec:sampling});
+  \item the fixed canvas: how a fixed-length model chooses its answer length, and what that costs (Section~\ref{sec:canvas});
+  \item the wider family of dLLMs and the main ways people make them faster (Section~\ref{sec:family}).
 \end{enumerate}
+It ends with a takeaway and a set of self-check questions with answers.
+
+\paragraph{Notation used throughout.} Values in brackets are ESPO's Sudoku settings.
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{lL}
+\toprule
+Symbol & Meaning \\
+\midrule
+$x$ & the prompt; never masked [$P\approx350$ tokens] \\
+$y=(y^1,\dots,y^L)$ & the answer, a canvas of $L$ slots [$L=256$] \\
+\M & the mask token [id 126336 in LLaDA] \\
+$t\in[0,1]$ & noise level: each answer slot is masked with probability $t$ \\
+$y_t$ & the answer with masks applied at level $t$ \\
+$l$ & the number of masked slots; $l\approx tL$ \\
+$p_\theta(y^i\mid y_t,x)$ & the network's distribution over the vocabulary for slot $i$ \\
+$K$ & number of sampling steps [128] \\
+$B$ & block length of the semi-autoregressive sampler [32] \\
+$S=P+L$ & length of the full sequence the network sees [$\approx606$] \\
+$\elbo_\theta(y\mid x)$ & the ELBO, a lower bound on $\log\pi_\theta(y\mid x)$ \\
+$M$ & Monte Carlo samples per ELBO estimate [2] \\
+\bottomrule
+\end{tabularx}
+\end{center}
 
 \section{From autoregressive to ``fill in the blanks''}\label{sec:ar-vs-mdm}
 
@@ -125,7 +151,7 @@ An AR model is a writer who can never look ahead and never go back. A masked dif
 \toprule
  & Gain & Cost \\
 \midrule
-Bidirectional attention & every prediction sees context on both sides; no ``reversal curse'' & no KV cache: every step recomputes the whole sequence \\
+Bidirectional attention & every prediction sees context on both sides; no ``reversal curse'' & no KV cache: every step recomputes the whole sequence, $\approx128\times$ the generation compute of a cached AR model (Section~\ref{sec:nocache}) \\
 Several tokens per step & fewer steps than tokens ($K<L$) & tokens committed together are drawn independently, so quality drops as $L/K$ grows (Section~\ref{sec:parallel}) \\
 Any order & can commit easy tokens first (crossword strategy) & the order the sampler picks is not the order the likelihood bound assumes (Section~\ref{sec:what-sampler}) \\
 Fixed canvas of $L$ slots & the model can plan the whole answer at once & the length must be chosen in advance; short answers pay for EOS padding \\
@@ -277,10 +303,11 @@ It has less variance than Eq.~\eqref{eq:elbo}, because it removes the randomness
 
 \subsection*{Pre-training versus SFT}
 \begin{itemize}
-  \item \textbf{Pre-training} has no prompt: the whole sequence (4096 tokens for LLaDA) is masked at level $t$. LLaDA-8B was pre-trained this way on 2.3T tokens.
-  \item \textbf{SFT} keeps the prompt clean and masks only the response, exactly as in Eq.~\eqref{eq:elbo}. LLaDA-8B-Instruct was fine-tuned on 4.5M prompt--response pairs.
+  \item \textbf{Pre-training} has no prompt: the whole sequence is masked at level $t$. LLaDA-8B used sequences of 4096 tokens, 2.3T tokens in total, and about 0.13M H800 GPU-hours. 1\% of sequences were cut to a random length in $[1,4096]$, so the model also sees short inputs. The learning rate followed a warmup--stable--decay schedule. Apart from the masking and the $1/t$-weighted loss, this is an ordinary LLM pre-training run.
+  \item \textbf{SFT} keeps the prompt clean and masks only the response, exactly as in Eq.~\eqref{eq:elbo}. LLaDA-8B-Instruct was fine-tuned on 4.5M prompt--response pairs. The prompt stays clean because at inference it is always fully visible; masking it would train for a situation that never occurs. ESPO's likelihood does the same: \code{forward\_process} only masks answer positions.
   \item \textbf{EOS padding.} During SFT, short responses are padded with \code{<|eos|>} up to the batch length, and the padding is treated as ordinary response tokens: it gets masked and predicted. The model therefore learns to fill the tail of the canvas with EOS. This is how a fixed-length model ``chooses'' its answer length, and it is why ESPO's 256-token completions end in a run of EOS tokens.
 \end{itemize}
+{\footnotesize The pre-training and SFT figures come from the LLaDA paper (Nie et al., arXiv:2502.09992), which is not in \code{papers/}.}
 
 \subsection*{A worked example: two-token answers}
 Take data with two equally likely answers, ``New York'' and ``Los Angeles'' ($L=2$), and a perfect mask predictor:
@@ -324,9 +351,117 @@ Training & pre-trained from scratch on 2.3T tokens, then SFT on 4.5M pairs \\
 
 \paragraph{One forward pass, many predictions.} A single pass returns a prediction for \emph{every} position at once, exactly like an AR model returns all next-token distributions at once. The difference is what conditions each prediction: in LLaDA, every position sees every other position, including the \M{} slots to its right. The model always knows how much empty space is left.
 
-\paragraph{The cost of a step.} One step of generation is one full forward pass over prompt + answer, the same cost as one AR forward pass over the whole sequence. Because attention is bidirectional and the masked slots change at every step, no key or value is ever final, so nothing can be cached (note 01, Section~6). A 256-token answer in 128 steps costs 128 full passes.
+\paragraph{The cost of a step.} One step of generation is one full forward pass over prompt + answer, the same cost as one AR forward pass over the whole sequence. Because attention is bidirectional and the masked slots change at every step, no key or value is ever final, so nothing can be cached. A 256-token answer in 128 steps costs 128 full passes. The next subsection explains why in detail.
+
+\subsection*{Why there is no KV cache}\label{sec:nocache}
+
+\paragraph{What a KV cache is.} In every attention layer $\ell$, each position $i$ produces a query, a key and a value from its hidden state $h_i^{\ell-1}$:
+\[
+q_i^\ell=W_Q h_i^{\ell-1},\qquad k_i^\ell=W_K h_i^{\ell-1},\qquad v_i^\ell=W_V h_i^{\ell-1},
+\]
+\[
+h_i^{\ell}=\sum_{j}\mathrm{softmax}_j\!\big(q_i^{\ell\top}k_j^\ell\big)\,v_j^\ell\quad(\text{followed by the MLP and residual connections}).
+\]
+The sum over $j$ runs over the positions that $i$ is allowed to attend to. A KV cache stores $k_j^\ell,v_j^\ell$ for all layers and earlier positions, so that a later step can reuse them instead of recomputing them. That is only valid if they are \emph{final}: if nothing they depend on can change any more.
+
+\paragraph{Why the cache is exact in an AR model.} With a causal mask, position $i$ attends only to $j\le i$. By induction over layers, $h_i^\ell$ depends only on tokens $1..i$. Once token $i$ is written, nothing to its left ever changes, so its keys and values in \emph{every} layer are final. Writing token $n{+}1$ needs one new query per layer, attending over the cached keys and values: the work of a single token. Generating a whole answer costs about as much as one forward pass over the full sequence, plus the attention reads.
+
+\paragraph{Why it breaks with bidirectional attention.} In LLaDA, position $i$ attends to \emph{every} position $j$, including slots to its right and slots that are still \M. Follow one generation step, in which two slots change from \M{} to real tokens:
+\begin{itemize}
+  \item \textbf{Layer 1:} $k_i^1,v_i^1$ depend only on the token at $i$ and its position. Only the two changed slots get new layer-1 keys and values; all others are unchanged.
+  \item \textbf{Layer 2 and above:} every position's layer-1 output $h_j^1$ attended to the two changed slots, so \emph{every} $h_j^1$ has changed. Every key and value in layers $2..32$ is therefore different. That includes the prompt, the already committed tokens, and the slots that are still masked.
+\end{itemize}
+So, exactly, only the layer-1 keys and values of unchanged slots could be reused, which is 1 of 32 layers. Every step has to recompute essentially everything. Figure~\ref{fig:kv} shows the difference on four positions.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  nd/.style={circle,draw=black!60,minimum size=0.62cm,inner sep=0pt,font=\footnotesize},
+  ch/.style={nd,fill=fresh,draw=orange!80!black,thick},
+  ok/.style={nd,fill=clean},
+]
+  % ---------- AR ----------
+  \node[font=\bfseries\small] at (1.95,2.55) {Causal (AR)};
+  \foreach \i in {1,...,4} {\node[ok] (a\i) at ({(\i-1)*1.3},0) {$\i$};}
+  \node[ch] (a3) at (2.6,0) {$3$};
+  \foreach \i in {1,2} {\node[ok] (b\i) at ({(\i-1)*1.3},1.7) {$\i$};}
+  \foreach \i in {3,4} {\node[ch] (b\i) at ({(\i-1)*1.3},1.7) {$\i$};}
+  \foreach \i in {1,...,4} {\foreach \j in {1,...,\i} {
+      \ifnum\j=3 \draw[orange!80!black,thick] (a\j) -- (b\i); \else \draw[black!25] (a\j) -- (b\i); \fi }}
+  \node[font=\footnotesize,anchor=east] at (-0.5,0) {layer 1};
+  \node[font=\footnotesize,anchor=east] at (-0.5,1.7) {layer 2};
+  \node[font=\footnotesize,align=center] at (1.95,-0.85) {positions 1--2 unaffected:\\their keys/values stay valid};
+  % ---------- bidirectional ----------
+  \begin{scope}[xshift=7.2cm]
+  \node[font=\bfseries\small] at (1.95,2.55) {Bidirectional (LLaDA)};
+  \foreach \i in {1,...,4} {\node[ok] (c\i) at ({(\i-1)*1.3},0) {$\i$};}
+  \node[ch] (c3) at (2.6,0) {$3$};
+  \foreach \i in {1,...,4} {\node[ch] (d\i) at ({(\i-1)*1.3},1.7) {$\i$};}
+  \foreach \i in {1,...,4} {\foreach \j in {1,...,4} {
+      \ifnum\j=3 \draw[orange!80!black,thick] (c\j) -- (d\i); \else \draw[black!25] (c\j) -- (d\i); \fi }}
+  \node[font=\footnotesize,align=center] at (1.95,-0.85) {every position is affected:\\nothing can be reused};
+  \end{scope}
+\end{tikzpicture}
+\caption{What changes when position 3 changes (orange), e.g.\ a slot going from \M{} to a token. Lines show which layer-1 states each layer-2 state attends to. In the causal model only positions $\ge3$ are affected, and in AR generation those are new positions anyway. In the bidirectional model all four layer-2 states change, and so do their keys and values in every later layer.}
+\label{fig:kv}
+\end{figure}
+
+\paragraph{Blocks don't fix it.} The semi-autoregressive sampler (Section~\ref{sec:sampling}) finishes blocks left to right, which looks like it should make earlier blocks final. It doesn't: attention is still bidirectional, so a finished block keeps attending to the later blocks, which are still changing. Its hidden states, and therefore its keys and values, keep changing until the very last step. The same holds for the prompt.
+
+\paragraph{The cost, in numbers.} For ESPO's Sudoku setting ($P\approx350$ prompt tokens, $L=256$ answer slots, $S\approx606$), counted in token-forward-passes:
+\begin{center}
+\small
+\begin{tabular}{lrr}
+\toprule
+Generation scheme & Token-passes & Relative \\
+\midrule
+AR with KV cache (prompt once, then 256 one-token steps) & $350+256=606$ & 1$\times$ (=$1u$) \\
+LLaDA as in ESPO: 128 steps, each over all 606 positions & $128\times606=77{,}568$ & 128$\times$ \\
+LLaDA with one token per step ($K=L$) & $256\times606=155{,}136$ & 256$\times$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+Attention reads over the cache add some cost to the AR row, but the gap is two orders of magnitude.
+
+\paragraph{The hardware makes it worse.} A cached AR step processes one token per sequence, so it performs about 2 FLOPs per weight read from memory: it is \emph{memory-bound}. Batching many sequences is then almost free, because the weights are read once for the whole batch. That is why AR serving engines batch hundreds of sequences. A LLaDA step processes all $\approx606$ positions of every sequence, about 600 times more arithmetic per weight read, so it is \emph{compute-bound} even at small batch sizes. Extra batch adds proportionally more time. Fast-dLLM measured exactly this: plain LLaDA's throughput stops improving at batch size $\approx8$, while an AR model keeps scaling (note 01, Section~6). So the 128$\times$ in FLOPs turns almost directly into time.
+
+\paragraph{Where it does not matter.} The cache is a generation-time trick only. AR \emph{training} doesn't use one either: a single causal pass yields all $L$ conditionals at once. Likewise, each ELBO sample is one pass over a freshly masked sequence, so the likelihood side of ESPO neither has nor needs a cache. Its cost problem is different: several passes per estimate instead of one (Part~II).
+
+\paragraph{The ways around it.} All three attack the requirement that cached keys and values be final:
+\begin{enumerate}
+  \item \textbf{Accept approximately final.} Between adjacent steps, keys and values change very little: Fast-dLLM measured cosine similarities close to 1 for the prompt and for later blocks. Its PrefixCache and DualCache reuse them within a block and refresh them once per block. This is training-free and costs about 1 point of accuracy on greedy benchmarks, but the result is no longer exactly LLaDA.
+  \item \textbf{Make them truly final by changing the attention mask.} Block-causal attention (BD3-LM, Fast-dLLM v2) lets a block see earlier blocks but not later ones, so finished blocks are final and the cache is exact. A milder version stops only the \emph{prompt} from attending to the answer, which makes the prompt's cache exact (note 01, Section 7, L5). Both change the model, so they need at least a check, and possibly some adaptation training.
+  \item \textbf{Take fewer steps.} Confidence thresholds or early commit (Prophet) reduce how many full passes are needed, without caching anything.
+\end{enumerate}
+Note 01 works out what each of these would save in ESPO's training loop.
 
 \paragraph{Dream is slightly different.} Dream-7B is converted from the AR model Qwen2.5-7B and keeps its ``shifted'' output convention: the logits at position $i$ predict token $i{+}1$. ESPO's \code{get\_logits} handles this by dropping the last logit row for non-LLaDA models. LLaDA predicts each position at its own index.
+
+\subsection*{Anatomy of one forward pass in ESPO}
+Shapes for one generation batch of $b=6$ completions of a Sudoku prompt:
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{3.0cm}L}
+\toprule
+Tensor & Shape & Notes \\
+\midrule
+input ids & $[6,\ S\approx606]$ & prompt (left-padded to a common length within the batch), then 256 answer slots. \M{} is an ordinary token id with its own embedding row. \\
+attention mask & $[6,\ S]$ & 0 on left padding, 1 elsewhere. Passed during generation, \emph{not} passed in the likelihood passes (below). \\
+positions & --- & rotary embeddings encode \emph{relative} position, so a different amount of left padding does not change what the model computes between real tokens. \\
+hidden states & $[6,\ S,\ 4096]$ & through 32 bidirectional layers \\
+logits & $[6,\ S,\ 126{,}464]$ & $\approx$0.9\,GB in bf16 per pass. Generation uses the rows of the still-masked answer slots; the likelihood uses only the rows of slots it masked. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{A detail in the code: padding is visible in the likelihood passes.} Prompts are left-padded to a common length within each local batch (\code{padding\_side="left"}, \code{espo\_trainer.py:537}). Generation passes the attention mask, so the model ignores the padding. The ELBO passes (\code{\_get\_elbo} $\to$ \code{get\_logits}) pass no mask, so the padding tokens are attended to like real ones. When the prompts in a local batch have different token lengths, a completion is therefore scored on a slightly different input from the one it was generated from. Sudoku prompts are templated and nearly the same length, so the effect is probably small there; Countdown prompts vary more. It is cheap to check: log how many pad tokens each batch contains.
+
+\subsection*{Classifier-free guidance (switched off in ESPO)}
+The sampler supports classifier-free guidance (CFG). It runs the network twice per step, once on the real input and once with the prompt replaced by masks, and combines the logits as
+\[
+\ell=\ell_{\text{uncond}}+(w+1)\,\big(\ell_{\text{cond}}-\ell_{\text{uncond}}\big).
+\]
+For $w>0$ this pushes predictions towards what the prompt specifically implies. The masked-prompt pass acts as an unconditional model because pre-training had no prompt at all. CFG doubles the cost of every step. ESPO uses $w=0$ (\code{cfg\_scale=0.0}), so it costs nothing there.
 
 %----------------------------------------------------------------------
 \section{Generation in detail}\label{sec:sampling}
@@ -394,7 +529,9 @@ ESPO's \code{add\_gumbel\_noise} computes $\exp(\text{logits})/(-\log u)^{T}$ wi
 \[
 \arg\max_v\big(\text{logit}_v-T\log(-\log u_v)\big)=\arg\max_v\big(\text{logit}_v+T\,g_v\big),\qquad g_v\sim\text{Gumbel}(0,1),
 \]
-which is the Gumbel-max trick: it is an exact sample from $\mathrm{softmax}(\text{logits}/T)$. $T=0$ skips the noise and gives greedy decoding (ESPO's evaluation). $T=1$ samples from the model's own distribution (ESPO's rollouts, \code{generation\_temperature: 1.0}). The code uses float64 for the noise; its comment cites arXiv:2409.02908, which found that low-precision Gumbel sampling quietly lowers the effective temperature of masked diffusion models.
+which is the Gumbel-max trick: it is an exact sample from $\mathrm{softmax}(\text{logits}/T)$. $T=0$ skips the noise and gives greedy decoding (ESPO's evaluation). $T=1$ samples from the model's own distribution (ESPO's rollouts, \code{generation\_temperature: 1.0}). 
+
+\paragraph{Precision matters here, and the code may not do what its comment says.} The docstring of \code{add\_gumbel\_noise} says the noise is computed in float64. It cites arXiv:2409.02908, which found that low-precision Gumbel sampling quietly lowers the effective temperature of masked diffusion models. But \code{generate} passes \code{dtype = model.dtype} (\code{espo\_trainer.py:284}), and the model is loaded with \code{torch\_dtype: bfloat16}. In bfloat16, numbers just below 1 are spaced $2^{-8}$ apart, so $u$ can't get closer to 1 than $1-2^{-8}$. The largest noise any token can receive is then about $-\log(-\log(1-2^{-8}))\approx5.5$, against about 12 for the largest of 126k true Gumbel draws. Tokens whose logit is more than $\approx5.5$ below the top logit can never be sampled. If this reading is right, the rollouts are less diverse than temperature~1 would give. Confirm it with one print of the dtype inside \code{generate}, then compare rollout diversity (reward standard deviation within each group) with float64 noise. The evaluation code (\code{eval/generate\_utils.py}) uses float32 and greedy decoding, so it is unaffected.
 
 \paragraph{A subtlety in the low-confidence rule.} The confidence used for choosing slots is the \emph{un-noised} probability of the \emph{sampled} token. If the Gumbel noise picks an unlikely token at some slot, that slot gets a low confidence and is usually not committed this step. At the next step the slot is predicted and sampled again. So the sampler tends to reject unlikely draws, and the rollouts are sharper (lower-entropy) than temperature 1 suggests. This is my reading of the code, not something the papers measure, but it matters for RL: the rollouts' diversity is not the model's.
 
@@ -440,17 +577,98 @@ which is the Gumbel-max trick: it is an exact sample from $\mathrm{softmax}(\tex
 \end{figure}
 
 \subsection{What distribution do the rollouts come from?}\label{sec:what-sampler}
-This matters for RL, because ESPO's likelihood (the ELBO) is a statement about one particular distribution, and the rollouts come from another. Three gaps separate them:
+This matters for RL, because ESPO's likelihood (the ELBO) is a statement about one particular distribution, and the rollouts come from another. Four gaps separate them:
 \begin{enumerate}
   \item \textbf{Parallel decoding.} The ELBO's any-order reading (Part~II) is about writing one token at a time. The sampler writes 2 per step, each drawn independently from its marginal.
   \item \textbf{A data-dependent order.} The ELBO averages over \emph{uniformly random} orders. The low-confidence rule picks the order from the model's own confidence, which depends on the tokens sampled so far, and it tends to reject unlikely draws (the subtlety above).
   \item \textbf{Blocks.} The sampler only uses orders that go block by block. The ELBO averages over all $L!$ orders, most of which do not.
+  \item \textbf{Low-precision noise.} If the Gumbel noise really is computed in bfloat16 (above), low-probability tokens are never sampled, which sharpens the rollout distribution further.
 \end{enumerate}
+Part~II (Section~\ref{sec:gap-example}) puts numbers on the second gap with a two-token example.
 None of these is a bug: they are why the sampler works well. But ESPO, like every RL method for dLLMs, scores a rollout as if it had come from the ELBO's distribution. Keep that gap in mind for Part~IV's caveat; it is a natural place to look for improvements.
+
+%----------------------------------------------------------------------
+\section{The fixed canvas: answer length and EOS}\label{sec:canvas}
+
+An AR model decides its length by emitting EOS and stopping. A masked diffusion model is handed a canvas of $L$ slots before it starts, and must fill all of them.
+
+\paragraph{How the length gets chosen.} SFT padded short answers with EOS and trained the model to predict that padding (Section~\ref{sec:training}). So ``answer length'' is really ``where the model starts writing EOS''. With semi-autoregressive blocks, this is decided block by block: once the content is finished, the following blocks fill up with EOS. Nothing in the sampler forces every slot after the first EOS to be EOS, though: the model could in principle write content after a run of EOS. Check this before relying on ``stop once a block is all EOS'' (note 01).
+
+\paragraph{What the canvas costs.}
+\begin{itemize}
+  \item \textbf{Compute.} Each step is a forward pass over all $P+L$ tokens, and EOS slots cost exactly as much as content. A 60-token answer on a 256-slot canvas pays for 196 slots of padding at every step.
+  \item \textbf{Steps are tied to length.} ESPO's evaluation uses $K=L/2$ steps, so doubling the canvas doubles the steps \emph{and} lengthens every pass.
+  \item \textbf{Accuracy depends on $L$.} That is why the ESPO paper reports Table~1 at $L=128$, 256 and 512. Too short, and the reasoning or the answer doesn't fit. Too long, and there are more steps in which the model can wander. For Sudoku the best score is at $L=128$ (note 01).
+  \item \textbf{The likelihood includes the padding.} ESPO's ELBO is computed over all 256 slots, EOS included, and its ratio divides by $L=256$ rather than by the real answer length. Note 01 (Section 7, L7) discusses normalizing by the real length instead.
+\end{itemize}
+
+%----------------------------------------------------------------------
+\section{The wider family of diffusion LLMs}\label{sec:family}
+
+LLaDA is one point in a fast-growing design space. This map helps place the papers in \code{papers/} and the ideas in note 01.
+
+\paragraph{Model variants.}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.2cm}L>{\raggedright\arraybackslash}p{3.6cm}}
+\toprule
+Variant & What changes & Relevance here \\
+\midrule
+LLaDA-8B & trained from scratch; full bidirectional attention; low-confidence sampling in blocks & the model ESPO trains \\
+Dream-7B & initialized from the AR model Qwen2.5-7B; keeps the shifted outputs; samples by entropy ordering & ESPO's code path for non-LLaDA models \\
+Block diffusion (BD3-LM; Fast-dLLM v2) & causal attention \emph{between} blocks, bidirectional \emph{within} a block; exact KV cache; the likelihood factorizes over blocks & note 01's ``block-causal LLaDA'' direction \\
+Remasking samplers (e.g.\ ReMDM) & committed tokens may be masked again, which allows error correction & not used by ESPO \\
+Uniform-noise diffusion & noise replaces tokens with random tokens instead of \M, so any token can change at any step & historically weaker on text \\
+Commercial models & Mercury (Inception Labs), Gemini Diffusion, Seed Diffusion: closed models, mainly demonstrating speed & context only \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{Ways to make inference faster.} All of these keep the network and change only how it is run. Each attacks a different factor of ``number of steps $\times$ cost per step''.
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{2.6cm}L}
+\toprule
+Idea & Attacks & Examples and notes \\
+\midrule
+Approximate KV cache & cost per step & Fast-dLLM v1 (PrefixCache, DualCache), dKV-cache, dLLM-cache. Reuses keys and values that barely change between steps; an approximation under full attention. \\
+Confidence-threshold parallel decoding & number of steps & Fast-dLLM v1: commit every slot above a confidence threshold, keeping the factorization error small (Section~\ref{sec:parallel}). \\
+Early commit & number of steps & Prophet: stop once the answer region is confident and fill the rest in one pass (note 01, Section 8). \\
+Distillation & number of steps & SDTT, dParallel: train a student that needs fewer steps. Requires training. \\
+Exact cache via architecture & cost per step & block diffusion (above). Requires a different or adapted model. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+Note 01 works out how much each would save in ESPO's training loop. The short version: they speed up generation, but ESPO's likelihood estimates cost more than generation and are untouched by all of them.
 
 \begin{takeaway}
 A dLLM is a bidirectional Transformer that predicts hidden tokens from visible ones, with no notion of time. It is \emph{trained} by masking a random fraction of a clean answer and scoring its predictions with a $1/t$ weight: that weighted cross-entropy is exactly the diffusion ELBO. It \emph{generates} by starting from an all-masked canvas and committing a few predictions per step: the most confident ones, block by block, each drawn independently. The fewer the steps, the larger the error from drawing tokens independently, and the sampler that produces the RL rollouts is not the distribution that the ELBO describes.
 \end{takeaway}
+
+\subsection*{Check your understanding}
+Try to answer each question before reading the answer.
+\begin{enumerate}
+  \item \textbf{Why doesn't LLaDA take the noise level $t$ as input?}\\
+  Masking ignores token values, so given the visible tokens, $t$ carries no information about the hidden ones. The ideal prediction depends only on what is visible (Section~\ref{sec:reverse}).
+  \item \textbf{Where does the $1/t$ weight in the loss come from?}\\
+  From the KL between the true and learned reverse steps: each masked slot contributes $\frac{t-s}{t}$ times its cross-entropy, which becomes $\mathrm dt/t$ in the limit (Section~\ref{sec:training}).
+  \item \textbf{A perfect network commits all 256 slots in one step. What goes wrong?}\\
+  Every slot is drawn independently from its own marginal, so incompatible choices get combined (``New Angeles''). That is the factorization error (Section~\ref{sec:parallel}).
+  \item \textbf{LLaDA's sampler ``remasks'' tokens. Does that contradict ``committed tokens never change''?}\\
+  No. It discards predictions for slots it chose not to commit; those were never committed. Committed tokens are final.
+  \item \textbf{Why does ESPO's sampler use blocks of 32?}\\
+  Without blocks, the EOS padding at the end is the most confident prediction, so it would be committed first and fix the answer length before any content is written.
+  \item \textbf{Why can't LLaDA use a KV cache?}\\
+  Attention is bidirectional and masked slots change at every step, so no position's keys and values are ever final, not even the prompt's.
+  \item \textbf{Is the ELBO ever exactly $\log\pi_\theta(y\mid x)$?}\\
+  Yes, when every generation order assigns the answer the same probability, as in the two-token example of Section~\ref{sec:training}. It is loose when the network's conditionals disagree across orders (Section~\ref{sec:gap-example}).
+  \item \textbf{In ESPO's code, what does a draw of $l=0$ contribute to the ELBO?}\\
+  Nothing: no slot is masked, so no cross-entropy is computed. The code draws $l$ from $\{0,\dots,L\}$ and weights by $(L+1)/l$.
+  \item \textbf{How does a fixed-length model choose its answer length?}\\
+  By where it starts writing EOS, which it learned from the EOS padding in SFT (Section~\ref{sec:canvas}).
+  \item \textbf{Give four reasons ESPO's rollouts are not samples from the distribution the ELBO describes.}\\
+  Two tokens per step drawn independently; a confidence-based order instead of a uniformly random one; block-by-block orders only; and possibly low-precision Gumbel noise (Section~\ref{sec:what-sampler}).
+\end{enumerate}
 
 %======================================================================
 \part{The likelihood problem, and why the ELBO is the answer}
@@ -493,6 +711,19 @@ Summing over $k=1..L$ is the same as summing over $l=1..L$, which is $L\cdot\E_{
 \log\pi_\theta(y\mid x)=\log\E_\sigma\big[p_\theta^\sigma(y\mid x)\big]\;\ge\;\E_\sigma\big[\log p_\theta^\sigma(y\mid x)\big]=\elbo'_\theta(y\mid x).
 \]
 The gap is small when all orders agree on how likely $y$ is, which is roughly true for a well-trained model. Empirically the ELBO is a tight, reliable stand-in for log-likelihood: it is how dLLM perplexities are reported, and DPO-style methods for dLLMs work by plugging it in.
+
+\subsection*{A worked example of the gap}\label{sec:gap-example}
+A real network is not perfectly consistent: the conditionals it outputs for different orders need not come from any single joint distribution. Take $L=2$, the answer $y=(a,b)$, and a network that outputs
+\[
+p(y^1{=}a\mid\M\,\M)=0.5,\quad p(y^2{=}b\mid\M\,\M)=0.5,\quad p(y^2{=}b\mid a\,\M)=0.9,\quad p(y^1{=}a\mid\M\,b)=0.6.
+\]
+\begin{itemize}
+  \item Order ``slot 1 first'': $0.5\times0.9=0.45$. Order ``slot 2 first'': $0.5\times0.6=0.30$. The two orders disagree.
+  \item The order-averaged probability is $\pi=\tfrac12(0.45+0.30)=0.375$, so $\log\pi=-0.981$.
+  \item The ELBO is the average of the \emph{logs}: $\tfrac12(\log0.45+\log0.30)=-1.001$. The gap is $0.020$ nats.
+  \item Check with Eq.~\eqref{eq:elbo-discrete}. For $l=1$, one slot is masked and the weight is 2: $\tfrac12\cdot2\log0.6+\tfrac12\cdot2\log0.9=-0.616$. For $l=2$: $\log0.5+\log0.5=-1.386$. The average over $l$ is $-1.001$, as before.
+\end{itemize}
+Two lessons. First, the gap grows with how much orders disagree, and with $L=256$ there are $256!$ orders that can disagree. Second, a sampler that \emph{prefers} some orders draws from a different distribution than the order average $\pi$. In this example, a sampler that always fills slot 1 first produces $(a,b)$ with probability $0.45$, not $0.375$. The low-confidence sampler is such a sampler (Section~\ref{sec:what-sampler}); this is that gap in numbers.
 
 \begin{intuition}
 In an AR model, ``how likely is this answer?'' is answered by reading it left to right once. In a dLLM, the ELBO answers it by \emph{reading it in many random orders and averaging the log-likelihoods}. One Monte Carlo sample of the ELBO, ``mask $l$ random tokens, predict them, weight by $L/l$'', is a cheap, unbiased snapshot of one random step along one random order.
@@ -702,7 +933,7 @@ k_1=\Delta,\qquad k_2=\tfrac12\Delta^2,\qquad k_3=e^{-\Delta}-1+\Delta.
 \end{algorithm}
 
 \begin{caveat}
-The answers are produced by a \emph{specific sampler}: confidence-based unmasking, blocks of 32, 2 tokens per step, temperature 1.0. Section~\ref{sec:what-sampler} lists the three ways this sampler differs from the ``average over random orders'' distribution that the ELBO describes. ESPO, like every other method in this family, treats the ELBO as the log-probability of whatever the sampler produced. It works well in practice, but it is an approximation, and it is a reasonable place to look for improvements.
+The answers are produced by a \emph{specific sampler}: confidence-based unmasking, blocks of 32, 2 tokens per step, temperature 1.0. Section~\ref{sec:what-sampler} lists the four ways this sampler differs from the ``average over random orders'' distribution that the ELBO describes. ESPO, like every other method in this family, treats the ELBO as the log-probability of whatever the sampler produced. It works well in practice, but it is an approximation, and it is a reasonable place to look for improvements.
 \end{caveat}
 
 \section{Why sequence-level helps most on puzzles}
