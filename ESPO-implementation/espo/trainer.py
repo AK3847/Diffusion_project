@@ -164,14 +164,19 @@ class ESPOTrainer:
     ) -> dict[str, float]:
         self.model.eval()
         val_start = time.time()
-        gen_bs = min(self.cfg.gen_batch_size, len(val_samples))
-        all_decoded: list[str] = []
+        eval_bs = min(self.cfg.eval_batch_size, len(val_samples))
+        sorted_indices = sorted(
+            range(len(val_samples)),
+            key=lambda i: len(val_samples[i].prompt[0]["content"]),
+        )
+        all_decoded: list[str] = [""] * len(val_samples)
         for start in tqdm(
-            range(0, len(val_samples), gen_bs),
+            range(0, len(sorted_indices), eval_bs),
             desc=f"Val (step {step}, n={len(val_samples)})",
             leave=False,
         ):
-            batch = val_samples[start : start + gen_bs]
+            idx_chunk = sorted_indices[start : start + eval_bs]
+            batch = [val_samples[i] for i in idx_chunk]
             prompt_ids, prompt_mask = self._format_prompts(batch)
             prompt_len = prompt_ids.shape[1]
             out = generate(
@@ -190,9 +195,9 @@ class ESPOTrainer:
                 block_diffusion=self.cfg.block_diffusion,
                 eos_token_id=self.tokenizer.eos_token_id,
             )
-            all_decoded.extend(
-                self.tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
-            )
+            decoded_chunk = self.tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
+            for orig_idx, text in zip(idx_chunk, decoded_chunk):
+                all_decoded[orig_idx] = text
 
         if self.device.type == "cuda":
             torch.cuda.empty_cache()

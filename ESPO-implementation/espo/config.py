@@ -63,6 +63,7 @@ class ESPOConfig:
     save_every: int = 50
     eval_every: int = 50
     eval_samples: Optional[int] = None  # None = full test split
+    eval_batch_size: int = 32
     eval_preview_count: int = 2
     seed: int = 42
     output_dir: str = "runs/espo"

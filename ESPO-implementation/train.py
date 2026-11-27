@@ -50,6 +50,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--save-every", type=int, default=ESPOConfig.save_every)
     p.add_argument("--eval-every", type=int, default=ESPOConfig.eval_every, help="Run full validation + print sample generations every N steps (0 = base & final only).")
     p.add_argument("--eval-samples", type=int, default=None, help="Validation sample cap (default: full test split).")
+    p.add_argument("--eval-batch-size", type=int, default=ESPOConfig.eval_batch_size, help="Batch size for validation generation.")
     p.add_argument("--eval-preview-count", type=int, default=ESPOConfig.eval_preview_count)
     p.add_argument("--no-eval", action="store_true", help="Skip base and periodic validation entirely.")
     p.add_argument("--output-dir", type=str, default=None)
@@ -101,6 +102,7 @@ def main() -> None:
         save_every=args.save_every,
         eval_every=args.eval_every,
         eval_samples=eval_samples,
+        eval_batch_size=args.eval_batch_size,
         eval_preview_count=args.eval_preview_count,
         output_dir=output_dir,
         seed=args.seed,
