@@ -37,10 +37,11 @@ class ESPOConfig:
     use_prefix_cache: bool = True
     confidence_threshold: Optional[float] = 0.9
 
-    # Logging
+    # Logging & Checkpoints
     use_wandb: bool = False
     wandb_project: str = "espo"
     wandb_run_name: Optional[str] = None
+    hf_repo_id: Optional[str] = None
 
     # ESPO RL objective
     group_size: int = 6

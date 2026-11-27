@@ -68,6 +68,7 @@ class ESPOTrainer:
             and all(p.dtype == torch.float32 for p in trainable_params)
         )
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_fp16_scaler)
+        self._hf_repo_ready = False
 
         # If LoRA is enabled, disable_adapter() gives the exact reference model at zero VRAM cost.
         if config.beta > 0.0 and not config.use_lora:
@@ -168,6 +169,36 @@ class ESPOTrainer:
         os.makedirs(ckpt_dir, exist_ok=True)
         self.model.save_pretrained(ckpt_dir)
         self.tokenizer.save_pretrained(ckpt_dir)
+
+        if self.cfg.hf_repo_id:
+            try:
+                _load_dotenv()
+                from huggingface_hub import HfApi
+
+                api = HfApi()
+                if not self._hf_repo_ready:
+                    api.create_repo(self.cfg.hf_repo_id, exist_ok=True, private=True)
+                    self._hf_repo_ready = True
+
+                api.upload_folder(
+                    folder_path=ckpt_dir,
+                    repo_id=self.cfg.hf_repo_id,
+                    path_in_repo=f"step_{step}",
+                    commit_message=f"Upload checkpoint step {step}",
+                )
+                for fname in ("config.json", "resolved_args.yaml", "metrics.jsonl", "base_eval.json", "eval_history.jsonl"):
+                    fpath = os.path.join(self.cfg.output_dir, fname)
+                    if os.path.isfile(fpath):
+                        api.upload_file(
+                            path_or_fileobj=fpath,
+                            path_in_repo=fname,
+                            repo_id=self.cfg.hf_repo_id,
+                            commit_message=f"Update {fname} at step {step}",
+                        )
+                tqdm.write(f"[HF] Uploaded step_{step} to {self.cfg.hf_repo_id}")
+            except Exception as exc:
+                tqdm.write(f"[HF] Warning: failed to upload step_{step} to {self.cfg.hf_repo_id}: {exc}")
+
         return ckpt_dir
 
     @torch.no_grad()

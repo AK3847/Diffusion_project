@@ -86,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wandb", action=BOOL, default=False, help="Weights & Biases logging (WANDB_API_KEY from env or .env).")
     p.add_argument("--wandb-project", type=str, default=ESPOConfig.wandb_project)
     p.add_argument("--wandb-entity", type=str, default=None, help="W&B team/user (optional).")
+    p.add_argument("--hf-repo-id", type=str, default=None, help="Optional HF Hub repo ID (e.g. user/repo) to upload checkpoints and logs.")
     return p
 
 
@@ -217,6 +218,7 @@ def main() -> None:
         use_wandb=args.wandb,
         wandb_project=args.wandb_project,
         wandb_run_name=run_name,
+        hf_repo_id=args.hf_repo_id,
     )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
