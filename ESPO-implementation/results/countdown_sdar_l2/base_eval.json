@@ -1,0 +1,11 @@
+{
+  "model": "JetLM/SDAR-1.7B-Chat",
+  "task": "countdown",
+  "gen_length": 256,
+  "diffusion_steps": 256,
+  "step": 0,
+  "num_samples": 256,
+  "elapsed_s": 44.05,
+  "val_reward": 0.09296875000000013,
+  "val_accuracy": 0.05859375
+}

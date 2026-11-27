@@ -45,8 +45,8 @@ grad_ckpt: true
 seed: 42
 
 # --- Memory / throughput (RTX 5090 32GB: mu=8 at 24/6 peaked at 11.8GB) ---
-gen_batch_size: 48
-micro_batch_size: 12
+gen_batch_size: 96
+micro_batch_size: 24
 eval_batch_size: 64
 
 # --- Evaluation, checkpoints, logging -------------------------------------
