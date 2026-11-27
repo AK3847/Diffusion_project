@@ -48,9 +48,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=int, default=ESPOConfig.lora_alpha)
     p.add_argument("--no-grad-ckpt", action="store_true", help="Disable gradient checkpointing.")
     p.add_argument("--save-every", type=int, default=ESPOConfig.save_every)
-    p.add_argument("--eval-every", type=int, default=ESPOConfig.eval_every, help="Run validation + print sample generations every N steps (0 to disable).")
-    p.add_argument("--eval-samples", type=int, default=ESPOConfig.eval_samples)
+    p.add_argument("--eval-every", type=int, default=ESPOConfig.eval_every, help="Run full validation + print sample generations every N steps (0 = base & final only).")
+    p.add_argument("--eval-samples", type=int, default=None, help="Validation sample cap (default: full test split).")
     p.add_argument("--eval-preview-count", type=int, default=ESPOConfig.eval_preview_count)
+    p.add_argument("--no-eval", action="store_true", help="Skip base and periodic validation entirely.")
     p.add_argument("--output-dir", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--wandb", action="store_true", help="Enable Weights & Biases logging.")
@@ -69,6 +70,7 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     output_dir = args.output_dir or os.path.join("runs", f"{args.task}_{args.kl_estimator}")
+    eval_samples = args.eval_samples if (args.eval_samples and args.eval_samples > 0) else None
     is_sdar = "sdar" in args.model.lower()
     cfg = ESPOConfig(
         model_name=args.model,
@@ -98,7 +100,7 @@ def main() -> None:
         lr=args.lr,
         save_every=args.save_every,
         eval_every=args.eval_every,
-        eval_samples=args.eval_samples,
+        eval_samples=eval_samples,
         eval_preview_count=args.eval_preview_count,
         output_dir=output_dir,
         seed=args.seed,
@@ -139,17 +141,16 @@ def main() -> None:
     with open(os.path.join(cfg.output_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(dataclasses.asdict(cfg), f, indent=2)
 
-    val_dataset = (
-        load_task(
+    val_dataset = None
+    if not args.no_eval:
+        val_dataset = load_task(
             args.task,
             split="test",
-            num_samples=args.eval_samples,
+            num_samples=eval_samples,
             seed=args.seed,
             data_path=args.data_path,
         )
-        if cfg.eval_every > 0
-        else None
-    )
+        print(f"Loaded {len(val_dataset)} validation samples for task '{args.task}' (base eval + every {cfg.eval_every} steps).")
 
     trainer = ESPOTrainer(
         model=model,

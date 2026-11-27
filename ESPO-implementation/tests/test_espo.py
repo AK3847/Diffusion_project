@@ -274,3 +274,74 @@ def test_gsm8k_scorer():
     assert score_completion("gsm8k", "Reasoning... \\boxed{42}", meta) == (1.0, True)
     assert score_completion("gsm8k", "Reasoning... \\boxed{1,000}", {"answer": "1000"}) == (1.0, True)
     assert score_completion("gsm8k", "Reasoning... \\boxed{41}", meta) == (0.0, False)
+
+
+def test_trainer_runs_base_eval_and_periodic_val(tmp_path):
+    import json
+    from espo.config import ESPOConfig
+    from espo.tasks import TaskSample
+    from espo.trainer import ESPOTrainer
+
+    class _MockTokenizer:
+        eos_token_id = 0
+
+        def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False, **kwargs):
+            return msgs[0]["content"]
+
+        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=False):
+            ids = torch.ones((len(texts), 4), dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+        def batch_decode(self, ids, skip_special_tokens=True):
+            return ["\\boxed{42}" for _ in range(ids.shape[0])]
+
+        def save_pretrained(self, path):
+            pass
+
+    class _MockModel(_DummyMDLM):
+        def save_pretrained(self, path):
+            pass
+
+    model = _MockModel(vocab_size=24)
+    tok = _MockTokenizer()
+    cfg = ESPOConfig(
+        use_lora=False,
+        beta=0.0,
+        gen_length=4,
+        diffusion_steps=2,
+        block_length=4,
+        prompts_per_step=1,
+        group_size=2,
+        gen_batch_size=2,
+        micro_batch_size=2,
+        num_iterations=1,
+        num_mc=1,
+        total_steps=1,
+        save_every=0,
+        eval_every=1,
+        eval_samples=None,
+        eval_preview_count=1,
+        output_dir=str(tmp_path),
+    )
+    train_samples = [TaskSample(prompt=[{"role": "user", "content": "q"}], metadata={"answer": "42"})]
+    val_samples = [
+        TaskSample(prompt=[{"role": "user", "content": f"v{i}"}], metadata={"answer": "42"})
+        for i in range(3)
+    ]
+
+    trainer = ESPOTrainer(model=model, tokenizer=tok, mask_token_id=23, task_name="gsm8k", config=cfg)
+    trainer.train(train_samples, val_dataset=val_samples)
+
+    base_eval_file = tmp_path / "base_eval.json"
+    history_file = tmp_path / "eval_history.jsonl"
+    assert base_eval_file.is_file()
+    assert history_file.is_file()
+
+    base_data = json.loads(base_eval_file.read_text(encoding="utf-8"))
+    assert base_data["step"] == 0
+    assert base_data["num_samples"] == 3
+    assert base_data["val_accuracy"] == pytest.approx(1.0)
+
+    history = [json.loads(line) for line in history_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["step"] for row in history] == [0, 1]
+    assert history[1]["val_accuracy_delta"] == pytest.approx(0.0)

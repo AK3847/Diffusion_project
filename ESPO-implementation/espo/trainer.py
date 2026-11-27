@@ -158,11 +158,19 @@ class ESPOTrainer:
         step: int,
         val_samples: list[TaskSample],
         wandb_run=None,
+        base_metrics: Optional[dict[str, float]] = None,
+        save_json_path: Optional[str] = None,
+        eval_history_path: Optional[str] = None,
     ) -> dict[str, float]:
         self.model.eval()
+        val_start = time.time()
         gen_bs = min(self.cfg.gen_batch_size, len(val_samples))
         all_decoded: list[str] = []
-        for start in range(0, len(val_samples), gen_bs):
+        for start in tqdm(
+            range(0, len(val_samples), gen_bs),
+            desc=f"Val (step {step}, n={len(val_samples)})",
+            leave=False,
+        ):
             batch = val_samples[start : start + gen_bs]
             prompt_ids, prompt_mask = self._format_prompts(batch)
             prompt_len = prompt_ids.shape[1]
@@ -186,6 +194,9 @@ class ESPOTrainer:
                 self.tokenizer.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
             )
 
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
         total_rew = 0.0
         total_acc = 0
         lines = []
@@ -199,16 +210,52 @@ class ESPOTrainer:
                     f"  [Sample {idx}] score={rew:.3f} ok={ok} | meta={sample.metadata} | out={preview!r}"
                 )
 
-        val_metrics = {
-            "val_reward": total_rew / float(len(val_samples)),
-            "val_accuracy": total_acc / float(len(val_samples)),
+        n = len(val_samples)
+        val_metrics: dict[str, float] = {
+            "val_reward": total_rew / float(n),
+            "val_accuracy": total_acc / float(n),
         }
+        if base_metrics is not None:
+            val_metrics["val_accuracy_delta"] = val_metrics["val_accuracy"] - base_metrics["val_accuracy"]
+            val_metrics["val_reward_delta"] = val_metrics["val_reward"] - base_metrics["val_reward"]
+
+        elapsed_s = round(time.time() - val_start, 2)
+        tag = "Base Eval @ step 0" if step == 0 else f"Val @ step {step}"
+        delta_str = ""
+        if base_metrics is not None:
+            delta_str = (
+                f" (delta acc={val_metrics['val_accuracy_delta']:+.3f}, "
+                f"rew={val_metrics['val_reward_delta']:+.3f})"
+            )
         tqdm.write(
-            f"[Val @ step {step}] acc={val_metrics['val_accuracy']:.3f} | "
-            f"reward={val_metrics['val_reward']:.3f}"
+            f"[{tag} | n={n} | {elapsed_s:.1f}s] acc={val_metrics['val_accuracy']:.3f} | "
+            f"reward={val_metrics['val_reward']:.3f}{delta_str}"
         )
         for line in lines:
             tqdm.write(line)
+
+        record = {
+            "step": step,
+            "num_samples": n,
+            "elapsed_s": elapsed_s,
+            **val_metrics,
+        }
+        if save_json_path is not None:
+            with open(save_json_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "model": self.cfg.model_name,
+                        "task": self.task_name,
+                        "gen_length": self.cfg.gen_length,
+                        "diffusion_steps": self.cfg.diffusion_steps,
+                        **record,
+                    },
+                    f,
+                    indent=2,
+                )
+        if eval_history_path is not None:
+            with open(eval_history_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
         if wandb_run is not None:
             wandb_run.log(val_metrics, step=step)
         return val_metrics
@@ -223,6 +270,8 @@ class ESPOTrainer:
 
         os.makedirs(self.cfg.output_dir, exist_ok=True)
         metrics_path = os.path.join(self.cfg.output_dir, "metrics.jsonl")
+        eval_history_path = os.path.join(self.cfg.output_dir, "eval_history.jsonl")
+        base_eval_path = os.path.join(self.cfg.output_dir, "base_eval.json")
         rng = random.Random(self.cfg.seed)
 
         wandb_run = None
@@ -242,9 +291,18 @@ class ESPOTrainer:
         gen_bs = min(self.cfg.gen_batch_size, total_rollouts)
         micro_bs = min(self.cfg.micro_batch_size, total_rollouts)
 
-        pbar = tqdm(range(1, self.cfg.total_steps + 1), desc=f"ESPO ({self.task_name})")
-
         try:
+            base_metrics: Optional[dict[str, float]] = None
+            if val_dataset:
+                base_metrics = self._run_validation(
+                    step=0,
+                    val_samples=val_dataset,
+                    wandb_run=wandb_run,
+                    save_json_path=base_eval_path,
+                    eval_history_path=eval_history_path,
+                )
+
+            pbar = tqdm(range(1, self.cfg.total_steps + 1), desc=f"ESPO ({self.task_name})")
             for step in pbar:
                 step_start = time.time()
                 if self.device.type == "cuda":
@@ -431,7 +489,13 @@ class ESPOTrainer:
                     wandb_run.log({k: v for k, v in record.items() if k != "step"}, step=step)
 
                 if val_dataset and self.cfg.eval_every > 0 and step % self.cfg.eval_every == 0:
-                    self._run_validation(step, val_dataset, wandb_run=wandb_run)
+                    self._run_validation(
+                        step,
+                        val_dataset,
+                        wandb_run=wandb_run,
+                        base_metrics=base_metrics,
+                        eval_history_path=eval_history_path,
+                    )
 
                 pbar.set_postfix(
                     rew=f"{record['reward']:.3f}",
@@ -443,6 +507,15 @@ class ESPOTrainer:
 
                 if self.cfg.save_every > 0 and step % self.cfg.save_every == 0:
                     self._save_checkpoint(step)
+
+            if val_dataset and self.cfg.eval_every > 0 and self.cfg.total_steps % self.cfg.eval_every != 0:
+                self._run_validation(
+                    self.cfg.total_steps,
+                    val_dataset,
+                    wandb_run=wandb_run,
+                    base_metrics=base_metrics,
+                    eval_history_path=eval_history_path,
+                )
 
             self._save_checkpoint(self.cfg.total_steps)
         finally:

@@ -61,8 +61,8 @@ class ESPOConfig:
     micro_batch_size: int = 4
     total_steps: int = 200
     save_every: int = 50
-    eval_every: int = 25
-    eval_samples: int = 12
+    eval_every: int = 50
+    eval_samples: Optional[int] = None  # None = full test split
     eval_preview_count: int = 2
     seed: int = 42
     output_dir: str = "runs/espo"
