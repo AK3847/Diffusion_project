@@ -237,18 +237,20 @@ def test_sudoku_generator_and_scorer():
     rew_bad, exact_bad = score_completion("sudoku", "no tags here", s.metadata)
     assert rew_bad == 0.0 and exact_bad is False
 
-    # Copying the 1-shot example solution must be heavily penalized when given clues differ
-    hack_meta = {"puzzle": "1002000423410023", "solution": "1432321423414123"}
-    rew_hack, exact_hack = score_completion("sudoku", "<answer>\n2431312412434312\n</answer>", hack_meta)
-    assert rew_hack < 0.05 and exact_hack is False
-
-    # Echoing the unsolved puzzle with '0's must receive 0.0
-    rew_echo, exact_echo = score_completion("sudoku", "<answer>\n1002000423410023\n</answer>", hack_meta)
+    # Echoing the unsolved puzzle with '0's gets 0.0 because empty cells ('0') never match solution ('1'-'4')
+    meta = {"puzzle": "1002000423410023", "solution": "1432321423414123"}
+    rew_echo, exact_echo = score_completion("sudoku", "<answer>\n1002000423410023\n</answer>", meta)
     assert rew_echo == 0.0 and exact_echo is False
 
-    # Genuine partial attempt (8/9 given clues, 5/7 empty cells) gets strong smooth signal
-    rew_good, exact_good = score_completion("sudoku", "<answer>\n1432321423414411\n</answer>", hack_meta)
-    assert rew_good > 0.50 and exact_good is False
+    # Partial/truncated output receives proportional empty-cell credit (ESPO paper reward)
+    rew_partial, exact_partial = score_completion("sudoku", "<answer>\n14323214\n</answer>", meta)
+    assert rew_partial == pytest.approx(5.0 / 7.0) and exact_partial is False
+
+    # Bundled unique-puzzle CSV loads disjoint train and test splits
+    train_set = load_task("sudoku", split="train")
+    test_set = load_task("sudoku", split="test")
+    assert len(train_set) == 2000 and len(test_set) == 500
+    assert {x.metadata["puzzle"] for x in train_set}.isdisjoint({x.metadata["puzzle"] for x in test_set})
 
 
 def test_countdown_generator_and_scorer():

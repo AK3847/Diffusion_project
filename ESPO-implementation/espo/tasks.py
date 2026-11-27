@@ -17,7 +17,6 @@ Rules: each row, column, and 2x2 box must contain digits 1-4 exactly once.
 Example:
 Puzzle: 0401002010030310
 <reasoning>
-Fill empty cells row by row so each row, column, and 2x2 box has 1-4 once:
 2 4 | 3 1
 3 1 | 2 4
 ----+----
@@ -30,13 +29,17 @@ Fill empty cells row by row so each row, column, and 2x2 box has 1-4 once:
 
 Respond in this exact format:
 <reasoning>
-Your step-by-step solving process
+[4x4 solved grid]
 </reasoning>
 <answer>
-[16-character solution string with digits 1-4 only, no spaces or separators]
+[16-character solution string with digits 1-4 only, no spaces]
 </answer>
 
 Now, solve the following Sudoku puzzle: {puzzle}"""
+
+SUDOKU_DATA_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "sudoku_4x4_unique.csv"
+)
 
 # Countdown prompt copied verbatim from the ESPO repo (ESPO/espo/data_utils.py and
 # ESPO/eval/data_utils.py): REASONING_SYSTEM_PROMPT + task text, as one user turn.
@@ -127,7 +130,7 @@ def generate_sudoku_samples(
 def load_sudoku_csv(csv_path: str, limit: Optional[int] = None) -> list[TaskSample]:
     """Load 4x4 Sudoku puzzles from a CSV with 'Puzzle' and 'Solution' columns."""
     samples: list[TaskSample] = []
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             samples.append(_make_sudoku_sample(row["Puzzle"].strip(), row["Solution"].strip()))
@@ -142,30 +145,28 @@ def extract_answer_tag(text: str) -> Optional[str]:
 
 
 def score_sudoku(completion: str, metadata: dict[str, Any]) -> tuple[float, bool]:
-    """Score 4x4 Sudoku completion: requires valid 1-4 grid (0s get 0.0) and weights by given_acc^2."""
+    """Score 4x4 Sudoku completion using ESPO's empty-cell accuracy reward."""
     raw = extract_answer_tag(completion)
     if raw is None:
         return 0.0, False
 
     digits = "".join(ch for ch in raw if ch.isdigit())
-    valid_grid = len(digits) == 16 and set(digits).issubset({"1", "2", "3", "4"})
-    if not valid_grid:
+    if not digits:
         return 0.0, False
+
+    if len(digits) < 16:
+        digits = digits + "0" * (16 - len(digits))
+    elif len(digits) > 16:
+        digits = digits[:16]
 
     puzzle = metadata["puzzle"]
     solution = metadata["solution"]
-    given_indices = [i for i, ch in enumerate(puzzle) if ch != "0"]
     empty_indices = [i for i, ch in enumerate(puzzle) if ch == "0"]
     if not empty_indices:
         return 0.0, False
 
-    given_acc = (
-        sum(1 for i in given_indices if digits[i] == puzzle[i]) / float(len(given_indices))
-        if given_indices
-        else 1.0
-    )
-    empty_acc = sum(1 for i in empty_indices if digits[i] == solution[i]) / float(len(empty_indices))
-    return (given_acc**2) * empty_acc, (digits == solution)
+    correct_cells = sum(1 for i in empty_indices if digits[i] == solution[i])
+    return correct_cells / float(len(empty_indices)), (digits == solution)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +360,12 @@ def load_task(
     if name == "sudoku":
         if data_path is not None:
             return load_sudoku_csv(data_path, limit=num_samples)
+        if os.path.exists(SUDOKU_DATA_PATH):
+            all_samples = load_sudoku_csv(SUDOKU_DATA_PATH)
+            train_slice = all_samples[:2000]
+            test_slice = all_samples[2000:]
+            chosen = train_slice if split == "train" else (test_slice or train_slice)
+            return chosen[:num_samples] if num_samples is not None else chosen
         count = num_samples if num_samples is not None else (2000 if split == "train" else 200)
         offset_seed = seed if split == "train" else seed + 100_000
         return generate_sudoku_samples(count, seed=offset_seed)
