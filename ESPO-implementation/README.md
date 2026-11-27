@@ -11,7 +11,9 @@ Clean, minimal, pure-PyTorch implementation of **ESPO: ELBO-based Sequence-level
 | `espo/loss.py` | Sequence-level stabilized importance ratio `espo_loss` (Eq. 7–8) and `compute_kl` (`k1`, `k2`, `k3`) |
 | `espo/tasks.py` | Verifiable prompts, datasets/synthetic generators, and scorers for `sudoku`, `countdown`, and `gsm8k` |
 | `espo/trainer.py` | Pure-PyTorch `ESPOTrainer` (rollout, group advantage, antithetic mask sharing, `mu` policy updates, `disable_adapter()` ref policy) |
-| `train.py` | CLI for ESPO RL fine-tuning |
+| `train.py` | CLI for ESPO RL fine-tuning (`--config configs/*.yaml`, CLI flags override) |
+| `configs/` | YAML hyperparameter files (`countdown_sdar.yaml`) |
+| `scripts/` | Remote setup, `train.sh` launcher, Countdown eval |
 | `evaluate.py` | CLI for evaluating base or ESPO-tuned checkpoints across sequence lengths |
 | `tests/test_espo.py` | Unit tests for forward masking, coupled ELBO edge cases, KL estimators, loss, and task verifiers |
 
@@ -50,16 +52,30 @@ export HF_HOME=/path/to/big/disk/hf_cache                  # optional
 bash scripts/setup_remote.sh                                # uv venv + torch (cu128) + deps + unit tests
 # older driver?  TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124 bash scripts/setup_remote.sh
 
+echo 'WANDB_API_KEY=<key>' > .env                            # for W&B logging (git-ignored)
+
 tmux new -s espo                                            # survives SSH disconnects (Ctrl-b d to detach)
 bash scripts/eval_countdown_sdar.sh                         # base model on the 256-problem test set
-WANDB=1 bash scripts/run_countdown_sdar.sh                  # ESPO training (WANDB_API_KEY in .env or env)
-ADAPTER=runs/<run>/step_1000 bash scripts/eval_countdown_sdar.sh
+bash scripts/train.sh configs/countdown_sdar.yaml           # ESPO training
+ADAPTER=runs/<run>/step_500 bash scripts/eval_countdown_sdar.sh
 ```
 
-All hyperparameters in `scripts/run_countdown_sdar.sh` are env-var overridable
-(`GPU=1 STEPS=500 MU=4 PROMPTS_PER_STEP=8 bash scripts/run_countdown_sdar.sh`). Logs go to
-`runs/<run>/train.log`, metrics to `metrics.jsonl` / `eval_history.jsonl`, LoRA adapters to `step_N/`.
-If memory is tight, lower `GEN_BATCH_SIZE`, `MICRO_BATCH_SIZE`, `EVAL_BATCH_SIZE`.
+### Hyperparameters live in a YAML config
+
+`configs/countdown_sdar.yaml` holds every training setting (keys = `train.py` flag names with `_`),
+annotated with the paper's values. Edit it, or copy it to a new file per experiment. Any flag passed
+after the config overrides it:
+
+```bash
+bash scripts/train.sh configs/countdown_sdar.yaml --steps 10 --eval-every 0 --no-wandb   # timing test
+bash scripts/train.sh configs/countdown_sdar.yaml --num-iterations 8 --run-name mu8
+GPU=1 bash scripts/train.sh configs/my_experiment.yaml
+```
+
+Booleans are `true`/`false` in YAML and `--flag` / `--no-flag` on the CLI. Unknown keys are rejected.
+Each run writes to `runs/<run_name>/`: `train.log`, `resolved_args.yaml` (the exact merged settings),
+`metrics.jsonl`, `eval_history.jsonl`, and LoRA adapters in `step_N/`. If memory is tight, lower
+`gen_batch_size`, `micro_batch_size`, `eval_batch_size`.
 
 **Countdown data = ESPO paper**: training prompts from `Jiayi-Pan/Countdown-Tasks-3to4` (train split,
 3-number problems), test on `data/countdown_cd3_test.jsonl` (256 problems, copied from

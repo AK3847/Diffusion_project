@@ -1,0 +1,57 @@
+# ESPO on Countdown with JetLM/SDAR-1.7B-Chat (single GPU).
+#
+#   bash scripts/train.sh configs/countdown_sdar.yaml
+#   bash scripts/train.sh configs/countdown_sdar.yaml --steps 10 --eval-every 0   # quick test
+#
+# Any key can be overridden on the command line (--key-name value, --flag / --no-flag).
+# "paper:" comments = ESPO/recipes/run_countdown_llada.sh + recipes/train.yaml (LLaDA-8B, 8 GPUs).
+# The run's merged settings are saved to runs/<run>/resolved_args.yaml.
+
+# --- Task & model ---------------------------------------------------------
+task: countdown            # train: Jiayi-Pan/Countdown-Tasks-3to4 (3 nums); test: data/countdown_cd3_test.jsonl (256)
+model: JetLM/SDAR-1.7B-Chat # SDAR => block diffusion + thinking-mode template turned on automatically
+num_train_samples: null    # null = full training set
+
+# --- Generation (rollouts and validation) ---------------------------------
+gen_length: 256            # paper: 256
+block_length: 4            # SDAR's training block size (paper/LLaDA: 32)
+confidence_threshold: 0.9  # decode all tokens above this per step (SDAR's recommended 0.9); null = fixed schedule
+diffusion_steps: 256       # only used when confidence_threshold is null
+train_temperature: 1.0     # paper: 1.0
+eval_temperature: 0.0      # greedy validation
+
+# --- ESPO objective --------------------------------------------------------
+group_size: 6              # completions per prompt; paper: 6
+num_iterations: 2          # mu, policy updates per rollout batch; paper: 8 (~2.7x slower per step)
+num_mc: 1                  # M, mask samples per ELBO; paper: 2 (Fig. 4: ~no difference on Countdown)
+coupled: true              # complementary masks (scores every token once per sample)
+kl_estimator: k2
+beta: 3.0e-3               # paper: 3e-3 for Countdown
+clip_eps: 0.2              # paper's Countdown script passes --epsilon 0 (ratio clipped to exactly 1)
+
+# --- Optimization ----------------------------------------------------------
+steps: 500
+prompts_per_step: 16       # 16 x 6 = 96 completions per step; paper: 96
+lr: 3.0e-6                 # paper: 3e-6 (8B, LoRA r128/a64); try 1e-5 if reward stays flat
+weight_decay: 0.01
+max_grad_norm: 0.2
+lora: true
+lora_r: 64
+lora_alpha: 64
+grad_ckpt: true
+seed: 42
+
+# --- Memory / throughput (RTX 5090 32GB: mu=8 at 24/6 peaked at 11.8GB) ---
+gen_batch_size: 48
+micro_batch_size: 12
+eval_batch_size: 64
+
+# --- Evaluation, checkpoints, logging -------------------------------------
+eval: true                 # base eval at step 0, then every eval_every steps (0 = base and final only)
+eval_every: 50
+eval_preview_count: 2
+save_every: 50             # LoRA adapter -> runs/<run>/step_N/
+run_name: null             # null = countdown_sdar_<timestamp>; output_dir defaults to runs/<run_name>
+wandb: true                # needs WANDB_API_KEY in the environment or in ESPO-implementation/.env
+wandb_project: espo        # <- set to your W&B project name
+wandb_entity: null         # W&B team, if the project lives under one

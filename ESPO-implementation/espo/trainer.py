@@ -520,7 +520,7 @@ class ESPOTrainer:
                 if self.cfg.save_every > 0 and step % self.cfg.save_every == 0:
                     self._save_checkpoint(step)
 
-            if val_dataset and self.cfg.eval_every > 0 and self.cfg.total_steps % self.cfg.eval_every != 0:
+            if val_dataset and (self.cfg.eval_every <= 0 or self.cfg.total_steps % self.cfg.eval_every != 0):
                 self._run_validation(
                     self.cfg.total_steps,
                     val_dataset,
