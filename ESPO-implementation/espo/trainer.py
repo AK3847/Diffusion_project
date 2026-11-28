@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import random
+import shutil
 import time
 from typing import Optional
 
@@ -198,6 +199,17 @@ class ESPOTrainer:
                 tqdm.write(f"[HF] Uploaded step_{step} to {self.cfg.hf_repo_id}")
             except Exception as exc:
                 tqdm.write(f"[HF] Warning: failed to upload step_{step} to {self.cfg.hf_repo_id}: {exc}")
+
+        if self.cfg.keep_local_checkpoints > 0:
+            saved: list[tuple[int, str]] = []
+            for entry in os.listdir(self.cfg.output_dir):
+                if entry.startswith("step_") and entry[5:].isdigit():
+                    full = os.path.join(self.cfg.output_dir, entry)
+                    if os.path.isdir(full):
+                        saved.append((int(entry[5:]), full))
+            saved.sort(key=lambda x: x[0], reverse=True)
+            for _, old_dir in saved[self.cfg.keep_local_checkpoints :]:
+                shutil.rmtree(old_dir, ignore_errors=True)
 
         return ckpt_dir
 

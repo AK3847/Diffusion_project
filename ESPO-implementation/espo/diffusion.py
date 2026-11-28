@@ -92,6 +92,7 @@ def load_mdlm(
     ),
     gradient_checkpointing: bool = False,
     adapter_path: Optional[str] = None,
+    merge_adapter_path: Optional[str] = None,
 ):
     """Load an MDLM checkpoint and tokenizer, optionally attaching or loading LoRA."""
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
@@ -117,6 +118,10 @@ def load_mdlm(
                 model = _from_pretrained_with_dtype(AutoModelForMaskedLM, model_name, dtype)
             except Exception:
                 model = _from_pretrained_with_dtype(AutoModel, model_name, dtype)
+
+    if merge_adapter_path is not None:
+        model = PeftModel.from_pretrained(model, merge_adapter_path, is_trainable=False)
+        model = model.merge_and_unload()
 
     if adapter_path is not None:
         model = PeftModel.from_pretrained(model, adapter_path, is_trainable=use_lora)

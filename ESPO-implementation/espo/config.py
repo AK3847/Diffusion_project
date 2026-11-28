@@ -67,6 +67,7 @@ class ESPOConfig:
     micro_batch_size: int = 4
     total_steps: int = 200
     save_every: int = 50
+    keep_local_checkpoints: int = 2  # Retain only N most recent local step_* dirs (0 = keep all)
     eval_every: int = 50
     eval_samples: Optional[int] = None  # None = full test split
     eval_batch_size: int = 32

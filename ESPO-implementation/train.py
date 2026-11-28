@@ -81,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-batch-size", type=int, default=ESPOConfig.eval_batch_size)
     p.add_argument("--eval-preview-count", type=int, default=ESPOConfig.eval_preview_count)
     p.add_argument("--save-every", type=int, default=ESPOConfig.save_every, help="Save LoRA adapter every N steps (0 = final only).")
+    p.add_argument("--keep-local-checkpoints", type=int, default=ESPOConfig.keep_local_checkpoints, help="Max local step_* checkpoints to retain (0 = keep all).")
+    p.add_argument("--init-adapter", type=str, default=None, help="Optional LoRA adapter to merge into base weights before attaching fresh ESPO LoRA.")
     p.add_argument("--run-name", type=str, default=None, help="Default: <config name or task>_<timestamp>.")
     p.add_argument("--output-dir", type=str, default=None, help="Default: runs/<run-name>.")
     p.add_argument("--wandb", action=BOOL, default=False, help="Weights & Biases logging (WANDB_API_KEY from env or .env).")
@@ -209,6 +211,7 @@ def main() -> None:
         weight_decay=args.weight_decay,
         max_grad_norm=args.max_grad_norm,
         save_every=args.save_every,
+        keep_local_checkpoints=args.keep_local_checkpoints,
         eval_every=args.eval_every,
         eval_samples=eval_samples,
         eval_batch_size=args.eval_batch_size,
@@ -242,6 +245,7 @@ def main() -> None:
         lora_alpha=cfg.lora_alpha,
         lora_target_modules=cfg.lora_target_modules,
         gradient_checkpointing=cfg.gradient_checkpointing,
+        merge_adapter_path=args.init_adapter,
     )
 
     dataset = load_task(

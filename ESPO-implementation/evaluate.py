@@ -17,6 +17,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--task", type=str, default="sudoku", choices=["sudoku", "countdown", "gsm8k"])
     p.add_argument("--model", type=str, default=ESPOConfig.model_name)
     p.add_argument("--adapter-path", type=str, default=None, help="Optional LoRA checkpoint directory.")
+    p.add_argument("--init-adapter", type=str, default=None, help="Optional SFT LoRA adapter to merge before loading --adapter-path.")
     p.add_argument("--block-diffusion", action="store_true", help="Enable block-diffusion generation (auto-enabled for SDAR models).")
     p.add_argument("--shift-logits", action="store_true", help="Set for Dream-style shifted logits.")
     p.add_argument("--data-path", type=str, default=None, help="Optional test-set path (sudoku CSV or countdown jsonl).")
@@ -142,6 +143,7 @@ def main() -> None:
         dtype=dtype,
         use_lora=False,
         adapter_path=args.adapter_path,
+        merge_adapter_path=args.init_adapter,
     )
     samples = load_task(
         args.task,

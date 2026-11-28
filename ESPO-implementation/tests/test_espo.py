@@ -1,6 +1,7 @@
 """Unit tests for ESPO core math, masking, ELBO estimation, and task verifiers."""
 
 import json
+import os
 
 import pytest
 import torch
@@ -365,7 +366,6 @@ def test_gsm8k_scorer():
 
 
 def test_trainer_runs_base_eval_and_periodic_val(tmp_path):
-    import json
     from espo.config import ESPOConfig
     from espo.tasks import TaskSample
     from espo.trainer import ESPOTrainer
@@ -503,3 +503,30 @@ def test_share_masks_computes_old_and_ref_once(tmp_path, monkeypatch):
 
     metrics = [json.loads(l) for l in (tmp_path / "shared" / "metrics.jsonl").read_text().splitlines()]
     assert {"time_gen_s", "time_precompute_s", "time_update_s"} <= metrics[0].keys()
+
+
+def test_keep_local_checkpoints_prunes_old_dirs(tmp_path):
+    from espo.config import ESPOConfig
+    from espo.trainer import ESPOTrainer
+
+    class _Tok:
+        eos_token_id = 0
+
+        def save_pretrained(self, path):
+            os.makedirs(path, exist_ok=True)
+
+    class _Model(_DummyMDLM):
+        def save_pretrained(self, path):
+            os.makedirs(path, exist_ok=True)
+
+    cfg = ESPOConfig(
+        use_lora=False,
+        output_dir=str(tmp_path),
+        keep_local_checkpoints=2,
+    )
+    trainer = ESPOTrainer(model=_Model(vocab_size=24), tokenizer=_Tok(), mask_token_id=23, task_name="sudoku", config=cfg)
+    for step in (50, 100, 150, 200):
+        trainer._save_checkpoint(step)
+
+    remaining = sorted(d.name for d in tmp_path.iterdir() if d.is_dir() and d.name.startswith("step_"))
+    assert remaining == ["step_150", "step_200"]
