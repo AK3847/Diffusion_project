@@ -284,6 +284,50 @@ def _wrap_4d_mask(mask_4d: Optional[torch.Tensor]):
     return {"full_attention": mask_4d}
 
 
+def _sample_transfer(
+    block_logits: torch.Tensor,
+    cur_block: torch.Tensor,
+    step_block_mask: torch.Tensor,
+    temperature: float,
+    remasking: str,
+    confidence_threshold: Optional[float],
+    step_k: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample candidate tokens and select which masked positions to unmask this step."""
+    logits_with_noise = add_gumbel_noise(block_logits, temperature=temperature)
+    x0 = torch.argmax(logits_with_noise, dim=-1)
+    bs = cur_block.shape[0]
+    device = cur_block.device
+
+    if remasking == "low_confidence":
+        probs = F.softmax(block_logits.float(), dim=-1)
+        x0_p = torch.gather(probs, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)
+    elif remasking == "random":
+        x0_p = torch.rand(x0.shape, device=device, dtype=torch.float32)
+    else:
+        raise NotImplementedError(f"Unsupported remasking strategy: {remasking}")
+
+    x0 = torch.where(step_block_mask, x0, cur_block)
+    confidence = torch.where(step_block_mask, x0_p, float("-inf"))
+
+    if confidence_threshold is not None:
+        above = step_block_mask & (x0_p >= confidence_threshold)
+        has_above = above.any(dim=1, keepdim=True)
+        best_idx = torch.argmax(confidence, dim=1, keepdim=True)
+        best_one_hot = torch.zeros_like(step_block_mask).scatter_(1, best_idx, True) & step_block_mask
+        transfer_index = torch.where(has_above, above, best_one_hot)
+    else:
+        transfer_index = torch.zeros_like(x0, dtype=torch.bool)
+        for b in range(bs):
+            k = int(step_k[b].item()) if step_k is not None else 1
+            k = min(k, int(step_block_mask[b].sum().item()))
+            if k > 0:
+                _, select_idx = torch.topk(confidence[b], k=k)
+                transfer_index[b, select_idx] = True
+
+    return x0, x0_p, transfer_index
+
+
 @torch.no_grad()
 def generate(
     model: torch.nn.Module,
@@ -300,7 +344,8 @@ def generate(
     confidence_threshold: Optional[float] = None,
     block_diffusion: bool = False,
     eos_token_id: Optional[int | Sequence[int]] = None,
-) -> torch.Tensor:
+    return_confidence: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Semi-autoregressive masked diffusion decoding with Fast-dLLM v1 and block-diffusion support.
 
     eos_token_id: one id or a list of stop ids (block-diffusion only). A row stops as soon as
@@ -319,6 +364,10 @@ def generate(
         full_attn_mask = F.pad(attention_mask, (0, gen_length), value=1)
     else:
         full_attn_mask = None
+
+    token_conf = (
+        torch.ones((bs, gen_length), device=device, dtype=torch.float32) if return_confidence else None
+    )
 
     num_blocks = gen_length // block_length
     steps_per_block = max(1, steps // num_blocks)
@@ -404,36 +453,23 @@ def generate(
                     block_logits = logits[:, slice_start:slice_end, :]
                     del logits
 
-            logits_with_noise = add_gumbel_noise(block_logits, temperature=temperature)
-            x0 = torch.argmax(logits_with_noise, dim=-1)
-
-            if remasking == "low_confidence":
-                probs = F.softmax(block_logits.float(), dim=-1)
-                x0_p = torch.gather(probs, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)
-            elif remasking == "random":
-                x0_p = torch.rand(x0.shape, device=device, dtype=torch.float32)
-            else:
-                raise NotImplementedError(f"Unsupported remasking strategy: {remasking}")
-
-            x0 = torch.where(step_block_mask, x0, x[:, start_idx:end_idx])
-            confidence = torch.where(step_block_mask, x0_p, float("-inf"))
-
-            if confidence_threshold is not None:
-                above = step_block_mask & (x0_p >= confidence_threshold)
-                has_above = above.any(dim=1, keepdim=True)
-                best_idx = torch.argmax(confidence, dim=1, keepdim=True)
-                best_one_hot = torch.zeros_like(step_block_mask).scatter_(1, best_idx, True) & step_block_mask
-                transfer_index = torch.where(has_above, above, best_one_hot)
-            else:
-                transfer_index = torch.zeros_like(x0, dtype=torch.bool)
-                for b in range(bs):
-                    k = int(num_transfer_tokens[b, step_idx].item())
-                    if k > 0:
-                        _, select_idx = torch.topk(confidence[b], k=k)
-                        transfer_index[b, select_idx] = True
+            step_k = num_transfer_tokens[:, step_idx] if num_transfer_tokens is not None else None
+            x0, x0_p, transfer_index = _sample_transfer(
+                block_logits,
+                x[:, start_idx:end_idx],
+                step_block_mask,
+                temperature=temperature,
+                remasking=remasking,
+                confidence_threshold=confidence_threshold,
+                step_k=step_k,
+            )
 
             block_x = x[:, start_idx:end_idx]
             block_x[transfer_index] = x0[transfer_index]
+            if token_conf is not None:
+                b_rel_start = block_idx * block_length
+                b_rel_end = (block_idx + 1) * block_length
+                token_conf[:, b_rel_start:b_rel_end][transfer_index] = x0_p[transfer_index]
 
         if bd_active and stop_ids is not None and end_idx < total_len:
             # Block diffusion is left-to-right across blocks, so a row is finished once it has
@@ -455,7 +491,262 @@ def generate(
                 use_cache=True,
             ).past_key_values
 
-    return x
+    return (x, token_conf) if token_conf is not None else x
+
+
+@torch.no_grad()
+def generate_counterfactual_branches(
+    model: torch.nn.Module,
+    base_seqs: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    prompt_len: int,
+    mask_id: int,
+    branch_mask: torch.Tensor,
+    group_size: int,
+    steps: int = 64,
+    block_length: int = 32,
+    temperature: float = 0.8,
+    remasking: str = "low_confidence",
+    shift_logits: bool = False,
+    use_prefix_cache: bool = False,
+    confidence_threshold: Optional[float] = None,
+    block_diffusion: bool = False,
+    eos_token_id: Optional[int | Sequence[int]] = None,
+    branch_blocks: Optional[Sequence[int]] = None,
+) -> torch.Tensor:
+    """Generate G counterfactual completions per prompt from a shared partially masked state.
+
+    Unmasked tokens inside branch_mask==False remain untouched (and for block diffusion,
+    only blocks >= branch_blocks[p] are denoised so downstream blocks stay consistent).
+    Returns tensor of shape [P * G, prompt_len + gen_length].
+    """
+    bs_p, total_len = base_seqs.shape
+    gen_length = total_len - prompt_len
+    if gen_length % block_length != 0:
+        raise ValueError(f"gen_length ({gen_length}) must be divisible by block_length ({block_length}).")
+
+    device = base_seqs.device
+    num_blocks = gen_length // block_length
+    steps_per_block = max(1, steps // num_blocks)
+    backbone, lm_head = _get_backbone_and_head(model)
+    bd_active = bool(block_diffusion and backbone is not None and lm_head is not None and not shift_logits)
+
+    stop_ids = None
+    if eos_token_id is not None:
+        ids = [eos_token_id] if isinstance(eos_token_id, int) else list(eos_token_id)
+        if ids:
+            stop_ids = torch.tensor(ids, dtype=torch.long, device=device)
+
+    out = base_seqs.repeat_interleave(group_size, dim=0).clone()
+
+    if bd_active and branch_blocks is not None:
+        model_dtype = next(backbone.parameters()).dtype
+        by_block: dict[int, list[int]] = {}
+        for p_idx, b_idx in enumerate(branch_blocks):
+            by_block.setdefault(int(b_idx), []).append(p_idx)
+
+        for start_blk, p_indices in by_block.items():
+            idx_t = torch.tensor(p_indices, dtype=torch.long, device=device)
+            sub_x = base_seqs[idx_t].repeat_interleave(group_size, dim=0).clone()
+            sub_mask = branch_mask[idx_t].repeat_interleave(group_size, dim=0)
+            sub_attn = attention_mask[idx_t].repeat_interleave(group_size, dim=0) if attention_mask is not None else None
+            full_attn_mask = F.pad(sub_attn, (0, gen_length), value=1) if sub_attn is not None else None
+
+            # Mask chosen positions in start_blk and all downstream blocks > start_blk
+            b_rel_start = start_blk * block_length
+            b_rel_end = (start_blk + 1) * block_length
+            blk_slice = sub_x[:, prompt_len + b_rel_start : prompt_len + b_rel_end]
+            blk_slice[sub_mask[:, b_rel_start:b_rel_end]] = mask_id
+            if b_rel_end < gen_length:
+                sub_x[:, prompt_len + b_rel_end :] = mask_id
+
+            prefix_len = prompt_len + b_rel_start
+            prefix_4d = _build_4d_causal_pad_mask(
+                full_attn_mask, prefix_len, model_dtype, device, block_length=block_length
+            )
+            prefix_pos = torch.arange(prefix_len, device=device).unsqueeze(0)
+            past_key_values = backbone(
+                sub_x[:, :prefix_len],
+                attention_mask=_wrap_4d_mask(prefix_4d),
+                position_ids=prefix_pos,
+                use_cache=True,
+            ).past_key_values
+
+            sub_bs = sub_x.shape[0]
+            for block_idx in range(start_blk, num_blocks):
+                start_idx = prompt_len + block_idx * block_length
+                end_idx = prompt_len + (block_idx + 1) * block_length
+                block_mask = sub_x[:, start_idx:end_idx] == mask_id
+                if block_mask.any():
+                    num_transfer = (
+                        None
+                        if confidence_threshold is not None
+                        else get_num_transfer_tokens(block_mask, steps_per_block)
+                    )
+                    max_steps = int(block_mask.sum(dim=1).max().item()) if confidence_threshold is not None else steps_per_block
+                    for step_idx in range(max_steps):
+                        step_block_mask = sub_x[:, start_idx:end_idx] == mask_id
+                        if not step_block_mask.any():
+                            break
+                        step_4d = _build_4d_pad_mask(full_attn_mask, block_length, end_idx, model_dtype, device)
+                        step_pos = torch.arange(start_idx, end_idx, device=device).unsqueeze(0)
+                        hidden = backbone(
+                            sub_x[:, start_idx:end_idx],
+                            attention_mask=_wrap_4d_mask(step_4d),
+                            position_ids=step_pos,
+                            past_key_values=past_key_values,
+                            use_cache=True,
+                        ).last_hidden_state
+                        block_logits = lm_head(hidden)
+                        del hidden
+                        past_key_values.crop(start_idx)
+
+                        step_k = num_transfer[:, step_idx] if num_transfer is not None else None
+                        x0, _, transfer_index = _sample_transfer(
+                            block_logits,
+                            sub_x[:, start_idx:end_idx],
+                            step_block_mask,
+                            temperature=temperature,
+                            remasking=remasking,
+                            confidence_threshold=confidence_threshold,
+                            step_k=step_k,
+                        )
+                        sub_x[:, start_idx:end_idx][transfer_index] = x0[transfer_index]
+
+                if stop_ids is not None and end_idx < total_len:
+                    done = torch.isin(sub_x[:, prompt_len:end_idx], stop_ids).any(dim=1)
+                    if done.any():
+                        sub_x[done, end_idx:] = stop_ids[0]
+                    if bool(done.all()):
+                        break
+
+                if block_idx < num_blocks - 1:
+                    blk_4d = _build_4d_pad_mask(full_attn_mask, block_length, end_idx, model_dtype, device)
+                    blk_pos = torch.arange(start_idx, end_idx, device=device).unsqueeze(0)
+                    past_key_values = backbone(
+                        sub_x[:, start_idx:end_idx],
+                        attention_mask=_wrap_4d_mask(blk_4d),
+                        position_ids=blk_pos,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    ).past_key_values
+
+            for local_i, p_idx in enumerate(p_indices):
+                out[p_idx * group_size : (p_idx + 1) * group_size] = sub_x[
+                    local_i * group_size : (local_i + 1) * group_size
+                ]
+        return out
+
+    # Full-sequence MDLM branch path: denoise ONLY masked positions in branch_mask
+    full_mask = branch_mask.repeat_interleave(group_size, dim=0)
+    out[:, prompt_len:][full_mask] = mask_id
+    full_attn_mask = (
+        F.pad(attention_mask.repeat_interleave(group_size, dim=0), (0, gen_length), value=1)
+        if attention_mask is not None
+        else None
+    )
+    init_mask = out[:, prompt_len:] == mask_id
+    if not init_mask.any():
+        return out
+
+    steps_eff = max(1, min(steps, int(init_mask.sum(dim=1).max().item())))
+    num_transfer = None if confidence_threshold is not None else get_num_transfer_tokens(init_mask, steps_eff)
+    max_steps = int(init_mask.sum(dim=1).max().item()) if confidence_threshold is not None else steps_eff
+
+    for step_idx in range(max_steps):
+        step_comp_mask = out[:, prompt_len:] == mask_id
+        if not step_comp_mask.any():
+            break
+        if backbone is not None and lm_head is not None:
+            hidden = backbone(out, attention_mask=full_attn_mask, use_cache=False).last_hidden_state
+            slice_h = hidden[:, -gen_length - 1 : -1, :] if shift_logits else hidden[:, -gen_length:, :]
+            comp_logits = lm_head(slice_h)
+            del hidden
+        else:
+            logits = model(out, attention_mask=full_attn_mask).logits
+            comp_logits = logits[:, -gen_length - 1 : -1, :] if shift_logits else logits[:, -gen_length:, :]
+            del logits
+
+        step_k = num_transfer[:, step_idx] if num_transfer is not None else None
+        x0, _, transfer_index = _sample_transfer(
+            comp_logits,
+            out[:, prompt_len:],
+            step_comp_mask,
+            temperature=temperature,
+            remasking=remasking,
+            confidence_threshold=confidence_threshold,
+            step_k=step_k,
+        )
+        out[:, prompt_len:][transfer_index] = x0[transfer_index]
+
+    return out
+
+
+def forward_shared_masked_logits(
+    model: torch.nn.Module,
+    base_seqs: torch.Tensor,
+    prompt_len: int,
+    mask_id: int,
+    branch_mask: torch.Tensor,
+    attention_mask: Optional[torch.Tensor] = None,
+    shift_logits: bool = False,
+    block_diffusion: bool = False,
+    block_length: int = 32,
+    branch_blocks: Optional[Sequence[int]] = None,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Compute logits on ONLY the shared masked positions in a single [P] forward pass.
+
+    Returns:
+        logits_per_prompt: list of P tensors, each shape [M_p, vocab_size].
+        mask_positions: list of P 1D index tensors inside [0, gen_length), each shape [M_p].
+    """
+    bs_p, total_len = base_seqs.shape
+    gen_length = total_len - prompt_len
+    device = base_seqs.device
+    backbone, lm_head = _get_backbone_and_head(model)
+    bd_active = bool(block_diffusion and backbone is not None and lm_head is not None and not shift_logits)
+
+    noisy_seq = base_seqs.clone()
+    noisy_seq[:, prompt_len:][branch_mask] = mask_id
+
+    if bd_active and branch_blocks is not None:
+        max_blk = max(int(b) for b in branch_blocks)
+        seq_end = prompt_len + (max_blk + 1) * block_length
+        seq_trunc = noisy_seq[:, :seq_end]
+        model_dtype = next(backbone.parameters()).dtype
+        attn_2d = F.pad(attention_mask, (0, (max_blk + 1) * block_length), value=1) if attention_mask is not None else None
+        mask_4d = _build_4d_causal_pad_mask(attn_2d, seq_end, model_dtype, device, block_length=block_length)
+        pos_ids = torch.arange(seq_end, device=device).unsqueeze(0)
+        hidden = backbone(
+            seq_trunc,
+            attention_mask=_wrap_4d_mask(mask_4d),
+            position_ids=pos_ids,
+            use_cache=False,
+        ).last_hidden_state
+        comp_h = hidden[:, prompt_len:, :]
+
+        # Project lm_head once on concatenated masked positions across all prompts
+        mask_trunc = branch_mask[:, : (max_blk + 1) * block_length]
+        flat_logits = lm_head(comp_h[mask_trunc])
+        counts = mask_trunc.sum(dim=1).tolist()
+        logits_per_prompt = list(torch.split(flat_logits, counts, dim=0))
+        mask_positions = [torch.nonzero(mask_trunc[p], as_tuple=False).squeeze(-1) for p in range(bs_p)]
+        return logits_per_prompt, mask_positions
+
+    full_attn = F.pad(attention_mask, (0, gen_length), value=1) if attention_mask is not None else None
+    if backbone is not None and lm_head is not None:
+        hidden = backbone(noisy_seq, attention_mask=full_attn, use_cache=False).last_hidden_state
+        comp_h = hidden[:, -gen_length - 1 : -1, :] if shift_logits else hidden[:, -gen_length:, :]
+        flat_logits = lm_head(comp_h[branch_mask])
+    else:
+        logits = model(noisy_seq, attention_mask=full_attn).logits
+        comp_logits = logits[:, -gen_length - 1 : -1, :] if shift_logits else logits[:, -gen_length:, :]
+        flat_logits = comp_logits[branch_mask]
+
+    counts = branch_mask.sum(dim=1).tolist()
+    logits_per_prompt = list(torch.split(flat_logits, counts, dim=0))
+    mask_positions = [torch.nonzero(branch_mask[p], as_tuple=False).squeeze(-1) for p in range(bs_p)]
+    return logits_per_prompt, mask_positions
 
 
 def forward_process(
