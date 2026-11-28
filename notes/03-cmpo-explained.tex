@@ -1,0 +1,467 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,tabularx,array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing,fit,backgrounds}
+\usepackage[most]{tcolorbox}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{2em}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\pref}{\mathrm{ref}}
+\newcommand{\pold}{\theta_{\mathrm{old}}}
+\newcommand{\Mset}{\mathcal{M}}
+\newcommand{\nM}{\bar{\mathcal{M}}}
+\newcommand{\KL}{\mathrm{KL}}
+
+% ---------- boxes ----------
+\newtcolorbox{intuition}[1][]{colback=blue!4,colframe=blue!50!black,fonttitle=\bfseries,title={Intuition#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{takeaway}[1][]{colback=green!5!white,colframe=green!40!black,fonttitle=\bfseries,title={Takeaway#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{caveat}[1][]{colback=orange!6!white,colframe=orange!70!black,fonttitle=\bfseries,title={A subtlety#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{risk}[1][]{colback=red!4!white,colframe=red!55!black,fonttitle=\bfseries,title={Risk#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+
+% ---------- token drawing (same palette as notes 02) ----------
+\definecolor{clean}{RGB}{214,230,250}
+\definecolor{fresh}{RGB}{255,214,165}
+\definecolor{maskc}{RGB}{225,225,225}
+\definecolor{promptc}{RGB}{200,200,235}
+\definecolor{good}{RGB}{200,240,200}
+\definecolor{bad}{RGB}{250,205,205}
+\tikzset{
+  tok/.style={draw=black!60,minimum width=0.95cm,minimum height=0.55cm,font=\small\ttfamily,inner sep=1pt,rounded corners=1pt},
+  tokc/.style={tok,fill=clean},
+  tokn/.style={tok,fill=fresh,draw=orange!80!black,thick},
+  tokm/.style={tok,fill=maskc,text=black!55},
+  tokp/.style={tok,fill=promptc},
+}
+% \tokrow{y}{x-offset}{list of style/text}
+\newcommand{\tokrow}[3]{%
+  \foreach \s/\w [count=\i] in {#3} {\node[\s] at ({#2+\i*1.05},#1) {\w};}}
+
+\title{\textbf{CMPO: Counterfactual Mask-Branching Policy Optimization}\\[4pt]\large What the new method does, what it actually optimizes, what it costs, and what to watch}
+\author{Project notes --- analysis of commit \code{f594ece}}
+\date{28 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\sloppy\noindent CMPO is a new RL fine-tuning method for masked diffusion LMs, added to \code{ESPO-implementation} in commit \code{f594ece} (\code{espo/cmpo.py}, new functions in \code{espo/diffusion.py}, \code{train\_cmpo.py}, \code{tests/test\_cmpo.py}). In place of ESPO's $G$ independent rollouts per prompt, each scored with a sequence-level ELBO and updated several times with PPO-style clipping, CMPO generates \emph{one} base rollout per prompt. It then masks a subset of that rollout's tokens (preferring the ones the sampler was least sure about) and re-generates only those tokens $G$ times. All $G$ ``counterfactual'' branches share the same visible context, so a single forward pass gives the model's predictions for every branch. The update is a reward-weighted cross-entropy (weights $=\mathrm{softmax}(\text{advantage}/\tau)$) plus an exact per-token KL to the reference model. These notes explain each piece, derive what the objective is mathematically (an MPO/AWR-style weighted maximum-likelihood step, which with the default $\tau$ is close to supervised fine-tuning on the correct branches), count its cost against ESPO, and list the risks and open questions I found in the implementation, ranked by how much they could affect results.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{CMPO on one page}
+%======================================================================
+
+\paragraph{The idea in three sentences.} RL for dLLMs is expensive because (i) you need $G$ full rollouts per prompt to get a group-relative advantage, and (ii) each rollout's likelihood is intractable, so ESPO estimates it with an ELBO that costs several forward passes per sequence, repeated for every inner update. CMPO attacks both costs. It makes the $G$ group members differ \emph{only on a chosen set of positions $\Mset$}, so every member has the same context $x_{\nM}$. Under the masked-diffusion model, the predicted distribution at each masked position depends only on that shared context, so one forward pass on the partially masked base sequence scores all $G$ branches at once.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}p{3.3cm}LL@{}}
+\toprule
+ & \textbf{ESPO} (\code{espo/trainer.py}) & \textbf{CMPO} (\code{espo/cmpo.py}) \\
+\midrule
+Rollouts per prompt & $G$ independent full rollouts & 1 full base rollout $+$ $G$ partial re-generations of $\Mset$ \\
+What differs across the group & everything & only the masked set $\Mset$ (plus all later blocks, in block-diffusion mode) \\
+Likelihood surrogate & sequence ELBO, random masks over the whole completion, $1/t$-weighted, coupled (2 passes per MC sample) & $\sum_{i\in\Mset}\log\pi_\theta(y_i\mid c,x_{\nM})$: one mask, one pass, no $1/t$ weight \\
+Policy objective & clipped sequence-level ratio $\times$ advantage (PPO/GRPO-style) & reward-weighted CE with weights $\mathrm{softmax}(A/\tau)$ (MPO/AWR-style) \\
+Importance ratio / clipping & yes, $\mu$ inner updates per batch & none: one gradient step per batch \\
+KL to reference & $k_2$ estimator on sequence ELBOs & exact analytic per-token KL at the masked positions \\
+Gradient-carrying passes per step & $\mu\cdot P\cdot G\cdot 2M$ (defaults: 48) & $P_{\text{active}}\le P$ (defaults: $\le 4$) \\
+Default model & Qwen3-0.6B MDLM & SDAR-1.7B (block diffusion, block length 4) \\
+\bottomrule
+\end{tabularx}
+\caption{ESPO vs CMPO at a glance. $P$ = prompts per step, $G$ = group size, $\mu$ = inner updates, $M$ = MC mask samples.}
+\label{tab:glance}
+\end{table}
+
+\begin{takeaway}
+\begin{itemize}
+  \item CMPO cuts the \emph{update} cost to one SFT-like forward/backward on $P$ sequences per step. Generation still produces $P\cdot G$ branches, but each re-generates only part of the sequence.
+  \item The objective is not a policy gradient. It is a weighted maximum-likelihood step toward the softmax-reweighted branches. With $\tau=0.5$ on standardized advantages, $\ge 97\%$ of the weight goes to the correct branches whenever rewards are binary (Section~\ref{sec:weights}). In practice it behaves like \emph{supervised fine-tuning on the correct counterfactuals}.
+  \item Two properties need empirical checking before trusting results. (a) All weights are positive, so tokens shared by all branches are reinforced regardless of reward, which pushes toward lower entropy (Section~\ref{sec:decomp}). (b) In block-diffusion mode (the default SDAR setup), only 2--3 tokens per prompt get a gradient, while everything downstream is re-sampled and affects the reward (Section~\ref{sec:risk-block}).
+\end{itemize}
+\end{takeaway}
+
+%======================================================================
+\section{One training step, end to end}
+%======================================================================
+
+Algorithm~\ref{alg:cmpo} is \code{CMPOTrainer.train} (\code{espo/cmpo.py:268}) with logging and checkpointing removed. The four numbered comments in the code (lines 322, 344, 380, 395) match steps 1--4 below.
+
+\begin{algorithm}[h]
+\caption{One CMPO step}\label{alg:cmpo}
+\begin{algorithmic}[1]
+\State Sample $P$ prompts $c_1,\dots,c_P$ \Comment{\code{prompts\_per\_step}=4}
+\State \textbf{(1) Base rollout:} $x_p,\ \text{conf}_p \gets \textsc{Generate}(c_p)$ at temperature 0.8 \Comment{1 rollout, not $G$}
+\State \textbf{(2) Choose mask:} $\Mset_p \gets \textsc{SelectMask}(x_p,\text{conf}_p)$ \Comment{least confident w.p.\ 0.7}
+\State \hspace{1.6em} $y_p^{(1..G)} \gets \textsc{Branch}(x_p,\Mset_p,G)$ \Comment{re-denoise $\Mset_p$ (and later blocks), $G=6$}
+\State \textbf{(3) Rewards:} $r_{p,g} \gets \textsc{Verify}(y_p^{(g)})$; keep prompts with $\max_g r_{p,g}-\min_g r_{p,g}>10^{-6}$
+\State \textbf{(4) Update} (active prompts only):
+\State \hspace{1.6em} $A_{p,g} \gets (r_{p,g}-\bar r_p)/(\sigma_p+10^{-4})$, \quad $w_{p,g}\gets \mathrm{softmax}_g(A_{p,g}/\tau)$ \Comment{$\tau=0.5$, detached}
+\State \hspace{1.6em} $\ell^\theta_{p,i} \gets \log\pi_\theta(\cdot\mid c_p, x_{p,\nM_p})$ for $i\in\Mset_p$ \Comment{\textbf{one} forward pass, batch $P$}
+\State \hspace{1.6em} $\ell^\pref_{p,i} \gets \log\pi_\pref(\cdot\mid c_p, x_{p,\nM_p})$ \Comment{no grad; LoRA adapter disabled}
+\State \hspace{1.6em} $\mathcal{L} \gets \mathrm{mean}_p\big[\mathrm{CE}_p\big] + \beta\,\mathrm{mean}_p\big[\KL_p\big]$ \Comment{$\beta=0.05$}
+\State \hspace{1.6em} one AdamW step with grad-norm clip 1.0
+\end{algorithmic}
+\end{algorithm}
+
+\begin{figure}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.6,0) {base $x$};
+  \tokrow{0}{0}{tokc/3,tokc/+,tokc/5,tokc/*,tokc/2,tokc/=,tokc/1,tokc/6}
+  \node[anchor=west,font=\scriptsize] at (9.6,0) {conf: \code{.97 .41 .95 .38 .96 .99 .93 .90}};
+
+  \node[anchor=east,font=\small] at (0.6,-0.9) {shared state};
+  \tokrow{-0.9}{0}{tokc/3,tokm/[M],tokc/5,tokm/[M],tokc/2,tokc/=,tokc/1,tokc/6}
+  \node[anchor=west,font=\scriptsize] at (9.6,-0.9) {$\Mset=\{2,4\}$ (two least confident)};
+
+  \node[anchor=east,font=\small] at (0.6,-1.9) {$y^{(1)}$};
+  \tokrow{-1.9}{0}{tokc/3,tokn/+,tokc/5,tokn/*,tokc/2,tokc/=,tokc/1,tokc/6}
+  \node[anchor=west,font=\scriptsize] at (9.6,-1.9) {$r=0$};
+  \node[anchor=east,font=\small] at (0.6,-2.7) {$y^{(2)}$};
+  \tokrow{-2.7}{0}{tokc/3,tokn/*,tokc/5,tokn/+,tokc/2,tokc/=,tokc/1,tokc/6}
+  \node[anchor=west,font=\scriptsize] at (9.6,-2.7) {$r=1$};
+  \node[anchor=east,font=\small] at (0.6,-3.5) {$y^{(3)}$};
+  \tokrow{-3.5}{0}{tokc/3,tokn/+,tokc/5,tokn/+,tokc/2,tokc/=,tokc/1,tokc/6}
+  \node[anchor=west,font=\scriptsize] at (9.6,-3.5) {$r=0$};
+
+  \draw[decorate,decoration={brace,amplitude=5pt,mirror}] (0.55,-4.0) -- (9.45,-4.0)
+     node[midway,below=7pt,font=\small,align=center]{one forward pass on the shared state gives $\pi_\theta(\cdot\mid x_{\nM})$ at positions 2 and 4;\\ the loss reads off $\log\pi_\theta$ of each branch's orange tokens, weighted by $\mathrm{softmax}(A/\tau)$};
+\end{tikzpicture}}
+\caption{Full-sequence (MDLM) case. Blue tokens are identical in every branch; only the orange masked positions are re-sampled. (The arithmetic is only a picture of ``tokens that matter''; the rewards are made up.)}
+\label{fig:branch}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.6,0) {base};
+  \tokrow{0}{0}{tokc/a,tokc/b,tokc/c,tokc/d,tokc/e,tokc/f,tokc/g,tokc/h,tokc/i,tokc/j,tokc/k,tokc/l}
+  \node[anchor=east,font=\small] at (0.6,-1.1) {branch input};
+  \tokrow{-1.1}{0}{tokc/a,tokc/b,tokc/c,tokc/d,tokm/[M],tokc/f,tokm/[M],tokc/h,tokm/[M],tokm/[M],tokm/[M],tokm/[M]}
+  \node[anchor=east,font=\small] at (0.6,-2.2) {loss input};
+  \tokrow{-2.2}{0}{tokc/a,tokc/b,tokc/c,tokc/d,tokm/[M],tokc/f,tokm/[M],tokc/h}
+  \foreach \x/\lab in {1.05/block 0, 5.25/block 1 (chosen), 9.45/block 2} {
+    \draw[decorate,decoration={brace,amplitude=4pt}] (\x-0.45,0.45) -- (\x+3.15-0.45+0.9,0.45) node[midway,above=4pt,font=\scriptsize]{\lab};
+  }
+  \node[anchor=west,font=\scriptsize,align=left] at (13.3,-1.1) {2 positions of block 1 $+$\\ \emph{all} of block 2 re-generated};
+  \node[anchor=west,font=\scriptsize,align=left] at (9.0,-2.2) {truncated after block 1; gradient\\ only at the 2 masked positions};
+\end{tikzpicture}}
+\caption{Block-diffusion (SDAR) case with block length 4. Branching must re-generate every later block, because those blocks were conditioned on the old content of block~1. The loss, however, only covers the masked positions inside block~1.}
+\label{fig:block}
+\end{figure}
+
+%======================================================================
+\section{Each component in detail}
+%======================================================================
+
+\subsection{Base rollout and per-token confidence}
+\code{generate} (\code{diffusion.py:332}) gained a \code{return\_confidence} flag. When it is set, every time a position is committed the sampler records $\text{conf}_i = \pi(\hat x_i)$, the softmax probability of the token it actually sampled (Gumbel noise at temperature 0.8, probability taken from the noiseless logits). The token-commit logic was moved into a shared helper \code{\_sample\_transfer} (\code{diffusion.py:287}), so the base sampler and the branch sampler use exactly the same rule.
+
+\begin{intuition}[: what low confidence means here]
+With \code{confidence\_threshold=0.9}, each step commits every masked token whose probability is $\ge 0.9$. If none qualifies, it commits only the single most confident one. So almost all tokens end up with $\text{conf}\ge0.9$. The low-confidence tokens are the ones the sampler was \emph{forced} to commit while still unsure. These are the ``forks'' where a different choice could plausibly change the outcome. Masking them is what makes CMPO's exploration targeted rather than random. The same intuition appears in AR-LLM work on branching at high-entropy tokens.
+\end{intuition}
+
+Positions after an early stop are filled with the stop id and keep $\text{conf}=1$. Mask selection excludes them anyway (next subsection).
+
+\subsection{Choosing the counterfactual mask}
+\code{select\_counterfactual\_mask} (\code{cmpo.py:86}) picks one mask per prompt.
+\begin{enumerate}
+  \item \textbf{Active length.} $L_{\text{act}}$ = index of the first stop token $+1$ (at least $\min(L,4)$). Padding after the answer is never masked.
+  \item \textbf{Size.} $f\sim\mathcal{U}[0.15,0.65]$ (multi-scale), and $k=\max\!\big(\min(n,2),\ \min(n,\mathrm{round}(f\cdot n))\big)$, where $n$ is the size of the region being masked. So at least 2 tokens are always masked.
+  \item \textbf{Which tokens.} With probability \code{uncertainty\_prob}$=0.7$, take the $k$ lowest-confidence tokens. Otherwise take $k$ uniformly random ones.
+  \item \textbf{Block mode only.} First pick \emph{one} block among the active blocks: the one with the lowest mean confidence in uncertainty mode, a random one otherwise. Then the $k$ tokens are chosen inside that block, so $n\le$ \code{block\_length}.
+\end{enumerate}
+
+\begin{caveat}[: how many tokens actually get masked]
+\begin{tabular}{@{}lll@{}}
+Full MDLM, $L=128$, full active length: & $n=128$ & $k\in[19,83]$ tokens \\
+SDAR, block length 4 (default in \code{train\_cmpo.py}): & $n\le 4$ & $k\in\{2,3\}$ tokens
+\end{tabular}
+
+\smallskip
+\noindent In SDAR mode the gradient therefore comes from 2--3 tokens per prompt, about 8--12 tokens per step with $P=4$. Section~\ref{sec:risk-block} discusses why this matters.
+\end{caveat}
+
+\subsection{Generating the counterfactual branches}
+\code{generate\_counterfactual\_branches} (\code{diffusion.py:498}) returns $[P\cdot G,\ \text{prompt}+L]$ token ids. There are two code paths.
+
+\paragraph{Full-sequence MDLM path} (\code{diffusion.py:640}). Copy each base sequence $G$ times, set the positions in $\Mset$ to \code{[MASK]}, and denoise them with the same commit rule. Two differences from the base sampler:
+\begin{itemize}
+  \item All masked positions are denoised \emph{jointly over the whole completion}, not block by block (semi-autoregressively) as in the base rollout.
+  \item Each step runs a full-sequence forward pass with no prefix cache, for up to $|\Mset|$ steps with the confidence threshold, or $\min(\text{steps},|\Mset|)$ without it.
+\end{itemize}
+The unmasked positions stay identical across all branches; the third test in \code{tests/test\_cmpo.py} checks this.
+
+\paragraph{Block-diffusion path.} Prompts are grouped by their chosen block $b$. For each group:
+\begin{enumerate}
+  \item Mask the chosen positions in block $b$, and mask \emph{every} position in blocks $>b$.
+  \item Prefill the KV cache with the prompt and blocks $<b$.
+  \item Decode blocks $b,\dots,B-1$ left to right, as the base sampler does, stopping early on a stop token.
+\end{enumerate}
+Re-generating the later blocks is necessary for consistency: their old content was conditioned on the old block $b$. It also means two branches can differ in far more than $\Mset$.
+
+\subsection{Rewards and active prompts}
+All $P\cdot G$ branches are decoded and scored with the task verifier. Reward shapes in \code{espo/tasks.py}:
+\begin{itemize}
+  \item Sudoku: fraction of empty cells filled correctly, in $[0,1]$.
+  \item Countdown: $\{0, 0.1, 1\}$, where 0.1 means well formatted but wrong.
+  \item GSM8K: $\{0,1\}$.
+\end{itemize}
+A prompt is \emph{active} only if its $G$ rewards are not all equal. Inactive prompts contribute nothing, including no KL term. If no prompt is active, the step does no update at all. The base rollout itself is never scored.
+
+\subsection{The shared-state forward pass}\label{sec:shared}
+This is the efficiency core. In a masked diffusion LM, the prediction at a masked position $i$ is a function of the visible tokens only:
+\[
+  \pi_\theta(\,\cdot\,\mid c, x_{\nM})_i,\qquad i\in\Mset .
+\]
+Every branch $g$ has the same visible tokens $x_{\nM}$ by construction. So the categorical distribution at position $i$ is \emph{the same for all $G$ branches}, and only the target token $y^{(g)}_i$ differs. One forward pass on the partially masked base sequence (batch $P$, not $P\cdot G$) gives all the log-probabilities the loss needs. \code{forward\_shared\_masked\_logits} (\code{diffusion.py:685}) runs this pass and applies the LM head only at the masked positions, which saves vocabulary-projection memory. A unit test monkeypatches it to assert that the batch is $\le P$, never $P\cdot G$.
+
+\begin{caveat}[: why this is still exact in block mode]
+In block mode the branches also differ in blocks $>b$, so their full sequences are \emph{not} identical. The trick still holds because SDAR uses block-causal attention (\code{\_build\_4d\_causal\_pad\_mask}: query in block $i$ sees keys in blocks $\le i$). Positions in block $b$ cannot see later blocks, so their context really is shared. The code also truncates the input after the largest chosen block in the batch.
+\end{caveat}
+
+\subsection{The loss}\label{sec:loss}
+\code{cmpo\_loss} (\code{cmpo.py:161}). For one active prompt (indices dropped):
+\begin{align}
+  A_g &= \frac{r_g-\bar r}{\sigma_r+10^{-4}},\qquad w_g = \frac{e^{A_g/\tau}}{\sum_h e^{A_h/\tau}}\quad(\text{detached}),\\
+  \mathrm{CE} &= \frac{1}{|\Mset|}\sum_{i\in\Mset}\sum_{g=1}^G w_g\,\big[-\log\pi_\theta(y^{(g)}_i\mid c,x_{\nM})\big],\label{eq:ce}\\
+  \KL &= \frac{1}{|\Mset|}\sum_{i\in\Mset}\sum_{v}\pi_\theta(v\mid\cdot)_i\,\big[\log\pi_\theta(v\mid\cdot)_i-\log\pi_\pref(v\mid\cdot)_i\big],\\
+  \mathcal{L} &= \mathrm{mean}_{p}\,\mathrm{CE}_p + \beta\,\mathrm{mean}_p\,\KL_p .
+\end{align}
+
+\paragraph{Soft-target view.} Define a per-position target distribution $q_i(v)=\sum_g w_g\,\mathbf{1}[y^{(g)}_i=v]$. Then
+\[
+  \mathrm{CE}=\frac{1}{|\Mset|}\sum_{i\in\Mset}H(q_i,\pi_{\theta,i}) = \frac{1}{|\Mset|}\sum_{i\in\Mset}\Big[H(q_i)+\KL(q_i\,\|\,\pi_{\theta,i})\Big].
+\]
+So CMPO is SFT toward a reward-weighted mixture of the branches' tokens at each masked position. The logged \code{ce\_loss} has a floor equal to the average entropy of $q_i$. It will not go to zero, even when the model fits the targets perfectly.
+
+\paragraph{The KL term} is computed exactly over the vocabulary, with no sampling estimator, at the same masked positions and context. With LoRA, the reference is the same network with the adapter disabled. With \code{--init-adapter}, an SFT adapter is merged into the base weights first, so the reference becomes the SFT model.
+
+%======================================================================
+\section{What CMPO is actually optimizing}
+%======================================================================
+
+\subsection{From KL-regularized RL to weighted maximum likelihood}\label{sec:mpo}
+The docstring calls the update a ``Gibbs projection''. Here is the standard derivation that makes the name precise. Consider one improvement step that trades advantage against staying close to the current policy:
+\[
+  \max_{\pi}\ \E_{y\sim\pi}[A(y)] - \tau\,\KL(\pi\,\|\,\pi_{\pold})
+  \quad\Longrightarrow\quad
+  \pi^\star(y)\ \propto\ \pi_{\pold}(y)\,e^{A(y)/\tau}.
+\]
+$\pi^\star$ is a Gibbs (Boltzmann) tilt of the current policy. Given samples $y^{(g)}\sim\pi_{\pold}$, self-normalized importance sampling approximates it by $\hat\pi^\star=\sum_g w_g\,\delta_{y^{(g)}}$ with exactly CMPO's weights $w_g=\mathrm{softmax}(A_g/\tau)$. Projecting back onto the model family by minimizing $\KL(\hat\pi^\star\,\|\,\pi_\theta)$ gives
+\[
+  \min_\theta\ -\sum_g w_g\,\log\pi_\theta(y^{(g)}) .
+\]
+Under the masked-diffusion factorization $\log\pi_\theta(y_\Mset\mid x_{\nM})\approx\sum_{i\in\Mset}\log\pi_\theta(y_i\mid x_{\nM})$, this is Eq.~\eqref{eq:ce}, up to the $1/|\Mset|$ normalization.
+
+This is the E-step/M-step structure of \textbf{MPO / V-MPO}, and the sample-based form of \textbf{AWR / reward-weighted regression}. As $\tau\to0$ it becomes \textbf{rejection-sampling fine-tuning} (RAFT, filtered behaviour cloning): SFT on the best sample. The $\beta$ term adds a second anchor to the \emph{reference} model, separate from the implicit trust region around $\pi_{\pold}$.
+
+\begin{caveat}[: the samples do not come from the policy being fitted]
+The derivation assumes $y^{(g)}\sim\pi_{\pold}(\cdot\mid x_{\nM})$, the factorized one-step marginals that the loss evaluates. The branches actually come from an \emph{iterative} sampler: confidence-ordered unmasking, temperature 0.8, threshold 0.9. That sampler is sharper and has inter-token correlations the factorized marginals cannot represent. The weights are therefore not proper importance weights for the scored distribution. Section~\ref{sec:decomp} shows the practical consequence.
+\end{caveat}
+
+\subsection{What the default weights look like}\label{sec:weights}
+Because advantages are standardized, $\tau$ acts on reward \emph{z-scores}: reward scale does not matter, only the ranking and spacing within the group. With $G=6$ and $\tau=0.5$ (numbers computed from the code's formula):
+
+\begin{center}\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Group rewards & weight per correct & weight per wrong & total mass on correct \\
+\midrule
+binary, 1 of 6 correct & 0.977 & 0.0046 & 97.7\% \\
+binary, 2 of 6 & 0.486 & 0.0070 & 97.2\% \\
+binary, 3 of 6 & 0.327 & 0.0060 & 98.2\% \\
+binary, 5 of 6 & 0.200 & 0.0009 & 99.9\% \\
+Countdown $(1,.1,.1,.1,.1,.1)$ & 0.977 & 0.005 each & 97.7\% \\
+Countdown $(.1,.1,.1,0,0,0)$ & --- & --- & 98\% on the 3 well-formatted \\
+Sudoku $(.9,.8,.75,.7,.6,.5)$ & \multicolumn{3}{c}{$(0.73,\ 0.16,\ 0.07,\ 0.03,\ 0.007,\ 0.002)$} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Varying $\tau$ for ``1 of 6 correct'': $\tau=0.5\to97.7\%$, $\tau=1\to74.5\%$, $\tau=2\to43.3\%$, $\tau=5\to25.5\%$ on the correct branch.
+
+\begin{takeaway}
+At $\tau=0.5$, CMPO is almost exactly ``SFT on the correct (or best) counterfactual branches''. For Sudoku's dense rewards it is roughly ``SFT on the top 1--2 branches''. The method is closer to on-policy rejection-sampling fine-tuning, localized to uncertain tokens, than to GRPO.
+\end{takeaway}
+
+\subsection{Gradient decomposition: a policy-gradient part and a sharpening part}\label{sec:decomp}
+Write $\ell_g=-\log\pi_\theta(y^{(g)}_\Mset\mid x_{\nM})$. Because $\sum_g w_g=1$,
+\[
+  \nabla\mathrm{CE}=\sum_g w_g\nabla\ell_g
+  =\underbrace{\sum_g\Big(w_g-\tfrac1G\Big)\nabla\ell_g}_{\text{zero-sum: GRPO-like, advantage }w_g-1/G}
+  \;+\;\underbrace{\tfrac1G\sum_g\nabla\ell_g}_{\text{SFT on all own samples}} .
+\]
+\begin{itemize}
+  \item The first term behaves like GRPO with a bounded, monotone transform of the advantage. For ``1 of 6 correct'' the effective advantages are $+0.81$ and $-0.16$.
+  \item The second term has zero expectation \emph{only if} the branches are exact samples from $\pi_\theta(\cdot\mid x_{\nM})$, by the score-function identity $\E_{y\sim\pi}[\nabla\log\pi(y)]=0$. As noted above they are not: they come from a sharper sampler. So in expectation this term distills the sharper sampler into the model, which \emph{lowers entropy} at the masked positions.
+  \item \textbf{Tokens shared by all branches.} If all $G$ branches put the same token $v$ at position $i$, that token gets the full SFT push $-\nabla\log\pi_\theta(v)$, regardless of the rewards. In GRPO the same token would get $\sum_g A_g=0$, i.e.\ no gradient.
+  \item \textbf{No direct push-down.} Wrong tokens are never pushed down explicitly. They only lose probability indirectly, through the softmax over the vocabulary.
+\end{itemize}
+
+\begin{risk}[: entropy collapse]
+Positive-only weights combined with a sharper-than-model sampler give a built-in sharpening drift. The exact KL term ($\beta=0.05$) counteracts it, but only at the masked positions. Things to watch: masked-position entropy over training, the fraction of branches that are identical (no metric for this yet), and \code{active\_prompt\_frac}. If branches collapse, prompts become inactive and learning stops. A cheap ablation: use zero-sum weights $\tilde w_g=w_g-1/G$, which removes the sharpening term but keeps everything else.
+\end{risk}
+
+\subsection{Which policy is being trained?}
+The loss trains the conditional ``re-fill these blanks given everything else'' distribution $\pi_\theta(y_\Mset\mid c,x_{\nM})$. At test time the model generates from scratch. CMPO assumes that improving the in-fill distribution at uncertain positions transfers to unconditional generation. That is plausible, since it is the same network and the same kind of prediction the sampler makes at each step, but it is an assumption to verify, not a guarantee.
+
+Compared with ESPO's ELBO, the CMPO surrogate is a single-mask, single-noise-level term of the MDLM ELBO, with no $1/t$ weight and with a \emph{non-random}, uncertainty-chosen mask. That is not a likelihood estimator and is not meant to be one. Its purpose is a local, low-variance credit signal. In the full-MDLM case the credit assignment is very clean: branches differ \emph{only} on $\Mset$, so any reward difference is caused by those tokens.
+
+\subsection{No ratio, no clipping}
+Each rollout batch gets exactly one gradient step, so $\theta=\pold$ when the loss is evaluated, and no importance ratio is needed. The only trust region is the learning rate and gradient clipping. Note that the CMPO defaults are much more aggressive than the ESPO Countdown config: \code{lr} $3\times10^{-5}$ vs $3\times10^{-6}$, \code{max\_grad\_norm} 1.0 vs 0.2.
+
+\subsection{The KL is local}
+The KL is exact, so it has no estimator variance, unlike ESPO's $k_2$ on noisy ELBOs. But it is a per-token KL of the conditional marginals under \emph{this step's} mask. It does not constrain unmasked positions or later blocks. It is a weaker anchor than a sequence-level KL.
+
+%======================================================================
+\section{Cost accounting}\label{sec:cost}
+%======================================================================
+
+Counts of full-length sequence passes per training step with each trainer's defaults (ESPO: $P=2,G=6,\mu=2,M=1$, coupled, fresh masks per update; CMPO: $P=4,G=6$):
+
+\begin{center}\small
+\begin{tabularx}{\textwidth}{@{}lLL@{}}
+\toprule
+Phase & ESPO & CMPO \\
+\midrule
+Generation & $P\cdot G=12$ full rollouts & $P=4$ full rollouts $+$ $P\cdot G=24$ partial re-generations \\
+No-grad scoring & ref: $\mu\cdot PG\cdot 2M=48$; old: $(\mu-1)\cdot PG\cdot2M=24$ & ref: $P_{\text{act}}\le4$ \\
+Forward $+$ backward & $\mu\cdot PG\cdot 2M=48$ & $P_{\text{act}}\le4$ \\
+Per prompt (fwd$+$bwd) & $2\mu MG=24$ & $1$ \\
+Positions with gradient & all $L$ tokens of every rollout & only $|\Mset|$ tokens per prompt \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{What ``single-pass RL at SFT cost'' means and does not mean.}
+\begin{itemize}
+  \item \textbf{Update phase: true.} It is one SFT-sized forward/backward on $P$ sequences, about $24\times$ fewer gradient passes per prompt than ESPO's defaults. Each pass also carries less signal, because only $|\Mset|$ positions get a gradient.
+  \item \textbf{Generation: not simply $G\times$ cheaper.}
+  \begin{itemize}
+    \item \emph{Block mode:} a branch costs about $(B-b)/B$ of a full rollout, where $b$ is the chosen block. If uncertain blocks tend to be early, branches cost nearly as much as full rollouts.
+    \item \emph{Full-MDLM mode:} branch denoising runs full-sequence forward passes with \emph{no prefix cache}, for up to $|\Mset|$ steps ($\le 83$ for $L=128$). The base rollout uses the prefix cache. Branch generation can therefore be slower than you would expect.
+  \end{itemize}
+  The trainer logs \code{time\_base\_gen\_s}, \code{time\_branch\_gen\_s} and \code{time\_update\_s} separately. Check these before claiming a speed-up.
+  \item Comparisons with ESPO should be made at \emph{matched wall-clock or GPU-hours}, not matched steps, and with aligned hyperparameters.
+\end{itemize}
+
+%======================================================================
+\section{Code map}
+%======================================================================
+
+\begin{center}\small
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+Location & Role \\
+\midrule
+\code{espo/cmpo.py:25} \code{CMPOConfig} & hyperparameters ($G=6,\tau=0.5,\beta=0.05$, \code{uncertainty\_prob}=0.7, mask fraction $[0.15,0.65]$, lr $3\times10^{-5}$, $P=4$, 300 steps) \\
+\code{espo/cmpo.py:86} \code{select\_counterfactual\_mask} & active length, multi-scale fraction, uncertainty vs random, block choice \\
+\code{espo/cmpo.py:161} \code{cmpo\_loss} & standardized advantage $\to$ softmax weights $\to$ weighted CE $+$ exact KL \\
+\code{espo/cmpo.py:225} \code{CMPOTrainer} & subclasses \code{ESPOTrainer}; reuses its optimizer, scaler, prompt formatting, validation, checkpointing \\
+\code{espo/cmpo.py:229} \code{\_compute\_ref\_masked\_logits} & reference logits (adapter disabled, or a frozen copy without LoRA) \\
+\code{espo/cmpo.py:268} \code{train} & the step loop (Algorithm~\ref{alg:cmpo}) and metric logging \\
+\code{espo/diffusion.py:287} \code{\_sample\_transfer} & shared commit rule (Gumbel sampling, confidence, threshold/top-$k$), refactored out of \code{generate} \\
+\code{espo/diffusion.py:332} \code{generate} & now optionally returns per-token commit confidence \\
+\code{espo/diffusion.py:498} \code{generate\_counterfactual\_branches} & block path (KV-cached, re-generates later blocks) and full path (line 640) \\
+\code{espo/diffusion.py:685} \code{forward\_shared\_masked\_logits} & one batch-$P$ pass; LM head only at masked positions; block-causal truncation \\
+\code{train\_cmpo.py} & CLI/YAML entry point; SDAR $\Rightarrow$ block diffusion, block length 4, thinking template \\
+\code{tests/test\_cmpo.py} & 4 CPU tests (below) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{New metrics in \code{metrics.jsonl}:} \code{best\_reward} (mean over prompts of the best branch), \code{any\_solve\_rate}, \code{active\_prompt\_frac}, \code{mean\_masked\_tokens}, \code{ce\_loss}, \code{kl}, and the three timing fields.
+
+\paragraph{Tests.} The tests check four things:
+\begin{enumerate}
+  \item $\KL=0$ when $\theta=\pref$, $\KL>0$ when the logits are perturbed, and gradients flow.
+  \item Mask selection: the expected block and positions in both modes, and the stop token is respected.
+  \item Branches keep unmasked tokens bit-for-bit, and the shared pass returns $[|\Mset_p|,V]$ per prompt.
+  \item An end-to-end two-step run where the gradient-carrying forward batch is always $P$, plus the checkpoint, eval and metrics files.
+\end{enumerate}
+\emph{Gaps:}
+\begin{itemize}
+  \item The dummy model has no \code{.model}/\code{.lm\_head}, so \code{\_get\_backbone\_and\_head} returns \code{None}. As a result \emph{none of the block-diffusion code paths}, the ones the default SDAR setup uses, are exercised by the tests.
+  \item No test checks that the shared-pass loss equals a naive per-branch computation.
+  \item I could not run the tests locally: there is no torch/pytest environment on this machine.
+\end{itemize}
+
+%======================================================================
+\section{Issues, risks and open questions (ranked)}
+%======================================================================
+
+\subsection{High impact}
+
+\paragraph{1. Block mode: tiny gradient footprint and diluted credit.}\label{sec:risk-block}
+With SDAR (block length 4), $|\Mset|\in\{2,3\}$, so each step trains about 10 tokens in total. Every branch also re-samples \emph{all later blocks}, often most of a 256-token answer. The reward difference between branches is then mostly caused by downstream tokens that receive no gradient. The 2--3 trained tokens are credited (via $w_g$) for outcomes they only partly caused. That is the opposite of the clean credit assignment of the full-MDLM case. Possible mitigations:
+\begin{itemize}
+  \item Choose blocks near the end more often.
+  \item Mask several blocks' uncertain tokens and score them all. Under block-causal attention each block's context is shared only if \emph{all} earlier blocks are identical, so this would need a per-block treatment.
+  \item Accept the cost and also score downstream tokens with per-branch passes.
+\end{itemize}
+At minimum, CMPO's SDAR results should be compared with a full-MDLM model before drawing conclusions about the method.
+
+\paragraph{2. Positive-only weights $\Rightarrow$ sharpening and no explicit negative signal.} See Section~\ref{sec:decomp}. This can look good early (accuracy rises as the model commits) and then plateau as diversity among branches drops. Ablate with zero-sum weights, and track entropy at the masked positions.
+
+\paragraph{3. Branch diversity governs everything.} Learning only happens on active prompts. Branches share all of $x_{\nM}$, so diversity comes only from $\Mset$. On easy prompts, or with small $|\Mset|$, all $G$ branches may get the same reward. \code{active\_prompt\_frac} is the key health metric. Including the (unscored) base rollout as a $(G{+}1)$-th member would cost one extra verification and no extra generation.
+
+\subsection{Medium impact}
+
+\paragraph{4. Sampler/scorer mismatch.} The branches come from the multi-step, temperature-0.8, confidence-thresholded sampler. They are scored with one-step factorized marginals. In the full path the branch sampler also differs from the base sampler (joint vs block-by-block). This makes the weights imperfect (Section~\ref{sec:mpo}) and feeds the sharpening drift.
+
+\paragraph{5. Full-path branch generation has no KV/prefix cache} and can take up to $|\Mset|$ full-sequence passes, so it may dominate step time. Measure it.
+
+\paragraph{6. Hyperparameters are not aligned with ESPO.} CMPO uses: lr $3\times10^{-5}$, clip 1.0, temperature 0.8, $\beta=0.05$, $P=4$, gen length 128. The ESPO Countdown config uses: lr $3\times10^{-6}$, clip 0.2, temperature 1.0, $\beta=3\times10^{-3}$, $P=16$, gen length 256. A fair comparison needs matched task settings and matched compute.
+
+\subsection{Low impact / cosmetic}
+\begin{itemize}
+  \item The loss averages over $|\Mset_p|$ within a prompt, then over prompts. A prompt with 2 masked tokens weighs as much as one with 80, so per-token gradient magnitude varies a lot with the mask size.
+  \item The \code{wandb.init} config expression in \code{train} is convoluted (\code{vars(cfg) if not hasattr(...) else cfg.\_\_dict\_\_}) but works for a dataclass.
+  \item \code{token\_conf} defaults to 1.0 for positions that were never sampled (after an early stop). This is harmless because of the active-length cutoff, but would matter if that cutoff changed.
+\end{itemize}
+
+%======================================================================
+\section{Suggested experiments}
+%======================================================================
+
+\begin{enumerate}
+  \item \textbf{Sanity run on a full-MDLM model} (e.g.\ the Qwen3-0.6B MDLM used for ESPO, Sudoku) where CMPO's credit assignment is clean, before reading much into SDAR runs.
+  \item \textbf{Weighting ablation:} softmax ($\tau\in\{0.5,1,2\}$) vs zero-sum $w_g-1/G$ vs hard best-of-$G$ (RAFT). This tells us whether the ``RL'' part matters beyond filtered SFT.
+  \item \textbf{Mask policy ablation:} \code{uncertainty\_prob} $\in\{0,0.7,1\}$ and mask fraction ranges. Does targeting the forks actually help?
+  \item \textbf{Diagnostics to add:} masked-position entropy; number of distinct branches per prompt; reward variance per group; fraction of masked positions where all branches agree.
+  \item \textbf{Matched-compute comparison with ESPO:} validation accuracy against GPU-hours, using the existing timing fields.
+  \item \textbf{Add the base rollout to the group} (free) and check whether \code{active\_prompt\_frac} rises.
+  \item \textbf{Tests:} a block-diffusion test with a dummy that exposes \code{.model}/\code{.lm\_head}, and an equivalence test of the shared-pass loss against a naive per-branch loss.
+\end{enumerate}
+
+%======================================================================
+\section{Self-check questions}
+%======================================================================
+
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+  \item \emph{Why does one forward pass suffice for $G$ branches?} \\ Because the masked-diffusion prediction at each masked position depends only on the visible tokens, and all branches share them. In block mode block-causal attention hides the later, branch-specific blocks.
+  \item \emph{Why is no importance ratio needed?} \\ Only one gradient step is taken per rollout batch, so $\theta=\pold$ when the loss is evaluated.
+  \item \emph{With binary rewards and $\tau=0.5$, what is CMPO approximately?} \\ SFT on the correct branches' masked tokens (at least 97\% of the weight), plus a per-token KL to the reference.
+  \item \emph{What does GRPO do with a token that all group members share, and what does CMPO do?} \\ GRPO: zero net gradient, since advantages sum to zero. CMPO: a full SFT push toward that token, since the weights sum to one.
+  \item \emph{Why does block mode re-generate all later blocks?} \\ Their old content was conditioned on the old version of the chosen block. Keeping it would produce inconsistent sequences.
+  \item \emph{Why can \code{ce\_loss} not reach zero?} \\ It is a cross-entropy to the soft target $q_i$, whose entropy is a floor whenever the weighted branches disagree.
+\end{enumerate}
+
+\end{document}
