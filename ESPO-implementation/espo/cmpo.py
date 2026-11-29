@@ -186,9 +186,9 @@ def cmpo_loss(
     for p in range(num_prompts):
         pos_p = mask_positions[p]
         r_p = rewards[p].float()
-        std_p = r_p.std(unbiased=False)
-        adv_p = (r_p - r_p.mean()) / (std_p + 1e-4)
-        weights_p = torch.softmax(adv_p / float(tau), dim=0).detach()  # [G]
+        max_r = r_p.max()
+        # Unnormalized winner advantage avoids /std blowup on low-spread wrong groups
+        alpha_p = torch.clamp(max_r - r_p.mean(), min=0.0).detach()
 
         log_p_theta = F.log_softmax(logits_theta[p].float(), dim=-1)  # [M_p, V]
         targets_p = grouped_branches[p, :, prompt_len + pos_p]  # [G, M_p]
@@ -197,7 +197,13 @@ def cmpo_loss(
             dim=-1,
             index=targets_p.unsqueeze(-1),
         ).squeeze(-1)  # [G, M_p]
-        ce_p = -(weights_p.unsqueeze(1) * lp_targets).sum(dim=0).mean()
+        branch_lp = lp_targets.mean(dim=1)  # [G]
+
+        # Mode-seeking single-winner selection (ties broken by highest current policy log-prob)
+        is_winner = r_p >= (max_r - 1e-6)
+        tie_scores = torch.where(is_winner, branch_lp.detach(), branch_lp.new_full((), float("-inf")))
+        best_g = int(torch.argmax(tie_scores).item())
+        ce_p = -alpha_p * branch_lp[best_g]
         ce_terms.append(ce_p)
 
         if beta > 0.0 and logits_ref is not None:

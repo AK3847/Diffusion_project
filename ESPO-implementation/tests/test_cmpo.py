@@ -69,6 +69,32 @@ def test_cmpo_loss_gibbs_weights_and_exact_kl():
     )
     assert m_shifted["kl"] > 1e-3
 
+    # Mode-seeking tie-break picks highest log-prob winner (zero cross-branch chimera averaging)
+    tied_branches = torch.zeros((4, 6), dtype=torch.long)
+    tied_branches[0, 3:] = 1
+    tied_branches[1, 3:] = 2
+    tied_logits = torch.zeros((3, 8))
+    tied_logits[:, 2] = 5.0  # branch 1 has much higher log-prob than branch 0
+    _, m_tied = cmpo_loss(
+        [tied_logits],
+        [tied_logits.detach()],
+        tied_branches,
+        [torch.tensor([0, 1, 2])],
+        torch.tensor([[1.0, 1.0, 0.0, 0.0]]),
+        prompt_len=3,
+        group_size=4,
+        beta=0.0,
+    )
+    # Breakthrough alpha = 1.0 - 0.5 = 0.5; selected mode is token 2 (nll ~ 0.05) -> ce_loss << 1.0
+    assert m_tied["ce_loss"] < 0.1
+
+    # Low-spread no-solve group gets proportionally tiny CE loss (no /std blowup)
+    logits_bad = [torch.randn(3, vocab)]
+    b6 = torch.randint(0, vocab, (6, 9))
+    _, m_bad = cmpo_loss(logits_bad, logits_bad, b6, [torch.tensor([0, 1, 2])], torch.tensor([[0.1, 0.1, 0.1, 0.1, 0.1, 0.0]]), prompt_len=3, group_size=6, beta=0.0)
+    _, m_win = cmpo_loss(logits_bad, logits_bad, b6, [torch.tensor([0, 1, 2])], torch.tensor([[1.0, 0.1, 0.1, 0.1, 0.1, 0.1]]), prompt_len=3, group_size=6, beta=0.0)
+    assert m_win["ce_loss"] > 10.0 * m_bad["ce_loss"]
+
 
 def test_select_counterfactual_mask_block_and_full():
     base_seqs = torch.full((2, 12), 5, dtype=torch.long)  # prompt_len=4, gen_length=8
