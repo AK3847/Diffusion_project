@@ -230,3 +230,24 @@ def test_cmpo_trainer_single_pass_per_prompt_and_eval(tmp_path, monkeypatch):
     metrics = [json.loads(l) for l in (tmp_path / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(metrics) == 2
     assert {"time_base_gen_s", "time_branch_gen_s", "time_update_s", "any_solve_rate"} <= metrics[0].keys()
+
+
+def test_solve_countdown_3_finds_valid_expression():
+    import sys
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from espo.tasks import score_completion
+    from sft_countdown import format_countdown_target, solve_countdown_3
+
+    cases = [
+        ([12, 5, 3], 57),
+        ([8, 2, 4], 10),
+        ([9, 3, 2], 5),
+        ([10, 4, 2], 7),
+    ]
+    for nums, target in cases:
+        expr = solve_countdown_3(nums, target)
+        assert expr is not None
+        text = format_countdown_target(nums, target, expr)
+        rew, ok = score_completion("countdown", text, {"nums": nums, "target": target})
+        assert rew == pytest.approx(1.0) and ok is True
