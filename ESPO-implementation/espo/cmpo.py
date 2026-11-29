@@ -169,7 +169,7 @@ def cmpo_loss(
     tau: float = 0.5,
     beta: float = 0.05,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Shared-state Gibbs projection + exact analytical KL over the masked subset M.
+    """Bounded signed counterfactual preference loss + exact analytical KL over the masked subset M.
 
     Expects `logits_theta[p]` of shape [M_p, V] computed in ONE backbone pass per prompt,
     `branches` of shape [P * G, total_len], and `rewards` of shape [P, G].
@@ -177,42 +177,66 @@ def cmpo_loss(
     num_prompts = len(logits_theta)
     if num_prompts == 0:
         zero = branches.new_zeros((), dtype=torch.float32)
-        return zero, {"loss": 0.0, "ce_loss": 0.0, "kl": 0.0}
+        return zero, {"loss": 0.0, "ce_loss": 0.0, "kl": 0.0, "margin": 0.0}
 
     grouped_branches = branches.view(num_prompts, group_size, -1)
     ce_terms: list[torch.Tensor] = []
     kl_terms: list[torch.Tensor] = []
+    margin_terms: list[torch.Tensor] = []
 
     for p in range(num_prompts):
         pos_p = mask_positions[p]
         r_p = rewards[p].float()
         max_r = r_p.max()
-        # Unnormalized winner advantage avoids /std blowup on low-spread wrong groups
-        alpha_p = torch.clamp(max_r - r_p.mean(), min=0.0).detach()
 
         log_p_theta = F.log_softmax(logits_theta[p].float(), dim=-1)  # [M_p, V]
         targets_p = grouped_branches[p, :, prompt_len + pos_p]  # [G, M_p]
-        lp_targets = torch.gather(
+        lp_theta_tok = torch.gather(
             log_p_theta.unsqueeze(0).expand(group_size, -1, -1),
             dim=-1,
             index=targets_p.unsqueeze(-1),
         ).squeeze(-1)  # [G, M_p]
-        branch_lp = lp_targets.mean(dim=1)  # [G]
+        branch_lp_theta = lp_theta_tok.mean(dim=1)  # [G]
 
         # Mode-seeking single-winner selection (ties broken by highest current policy log-prob)
         is_winner = r_p >= (max_r - 1e-6)
-        tie_scores = torch.where(is_winner, branch_lp.detach(), branch_lp.new_full((), float("-inf")))
+        tie_scores = torch.where(is_winner, branch_lp_theta.detach(), branch_lp_theta.new_full((), float("-inf")))
         best_g = int(torch.argmax(tie_scores).item())
-        ce_p = -alpha_p * branch_lp[best_g]
-        ce_terms.append(ce_p)
 
-        if beta > 0.0 and logits_ref is not None:
+        loser_mask = (r_p < (max_r - 1e-6)) & (targets_p != targets_p[best_g].unsqueeze(0)).any(dim=1)
+        if not loser_mask.any():
+            continue
+
+        if logits_ref is not None:
             log_p_ref = F.log_softmax(logits_ref[p].float(), dim=-1)
+            lp_ref_tok = torch.gather(
+                log_p_ref.unsqueeze(0).expand(group_size, -1, -1),
+                dim=-1,
+                index=targets_p.unsqueeze(-1),
+            ).squeeze(-1)
+            delta = branch_lp_theta - lp_ref_tok.mean(dim=1).detach()
+        else:
+            log_p_ref = None
+            delta = branch_lp_theta
+
+        loser_idx = torch.nonzero(loser_mask, as_tuple=False).squeeze(-1)
+        reward_gaps = (max_r - r_p[loser_idx]).detach()
+        margins = delta[best_g] - delta[loser_idx]
+        pref_p = (reward_gaps * F.softplus(-margins / float(tau))).mean()
+        ce_terms.append(pref_p)
+        margin_terms.append(margins.detach().mean())
+
+        if beta > 0.0 and log_p_ref is not None:
             p_theta = log_p_theta.exp()
             kl_p = (p_theta * (log_p_theta - log_p_ref)).sum(dim=-1).mean()
             kl_terms.append(kl_p)
 
+    if not ce_terms:
+        zero = branches.new_zeros((), dtype=torch.float32)
+        return zero, {"loss": 0.0, "ce_loss": 0.0, "kl": 0.0, "margin": 0.0}
+
     ce_loss = torch.stack(ce_terms).mean()
+    margin_mean = float(torch.stack(margin_terms).mean().item())
     if kl_terms and beta > 0.0:
         kl_loss = torch.stack(kl_terms).mean()
         total_loss = ce_loss + float(beta) * kl_loss
@@ -224,6 +248,7 @@ def cmpo_loss(
         "loss": float(total_loss.item()),
         "ce_loss": float(ce_loss.item()),
         "kl": float(kl_loss.item()),
+        "margin": margin_mean,
     }
     return total_loss, metrics
 
@@ -400,7 +425,7 @@ class CMPOTrainer(ESPOTrainer):
 
                 # 4. Single shared-state forward + backward pass ONLY over active prompts
                 t2 = time.time()
-                loss_metrics = {"loss": 0.0, "ce_loss": 0.0, "kl": 0.0}
+                loss_metrics = {"loss": 0.0, "ce_loss": 0.0, "kl": 0.0, "margin": 0.0}
                 grad_norm_val = 0.0
                 mean_masked = float(branch_mask.sum(dim=1).float().mean().item())
 
@@ -444,15 +469,16 @@ class CMPOTrainer(ESPOTrainer):
                         tau=self.cfg.tau,
                         beta=self.cfg.beta,
                     )
-                    self.scaler.scale(loss).backward()
-                    self.scaler.unscale_(self.optimizer)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        [p for p in self.model.parameters() if p.requires_grad],
-                        self.cfg.max_grad_norm,
-                    )
-                    grad_norm_val = float(grad_norm)
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
+                    if loss.requires_grad:
+                        self.scaler.scale(loss).backward()
+                        self.scaler.unscale_(self.optimizer)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            [p for p in self.model.parameters() if p.requires_grad],
+                            self.cfg.max_grad_norm,
+                        )
+                        grad_norm_val = float(grad_norm)
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
 
                 self._sync()
                 t_update = time.time() - t2
@@ -474,6 +500,7 @@ class CMPOTrainer(ESPOTrainer):
                     "loss": loss_metrics["loss"],
                     "ce_loss": loss_metrics["ce_loss"],
                     "kl": loss_metrics["kl"],
+                    "margin": loss_metrics["margin"],
                     "grad_norm": grad_norm_val,
                     "peak_vram_gb": peak_vram_gb,
                     "time_base_gen_s": round(t_base_gen, 2),

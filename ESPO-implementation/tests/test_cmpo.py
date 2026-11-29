@@ -50,6 +50,7 @@ def test_cmpo_loss_gibbs_weights_and_exact_kl():
         beta=0.05,
     )
     assert m_same["kl"] == pytest.approx(0.0, abs=1e-6)
+    assert m_same["margin"] == pytest.approx(0.0, abs=1e-6)
     assert m_same["ce_loss"] > 0.0
     loss_same.backward()
     assert all(l.grad is not None for l in logits_theta_same)
@@ -69,13 +70,39 @@ def test_cmpo_loss_gibbs_weights_and_exact_kl():
     )
     assert m_shifted["kl"] > 1e-3
 
-    # Mode-seeking tie-break picks highest log-prob winner (zero cross-branch chimera averaging)
+    # Signed counterfactual gradients: winner token pushed UP, loser token pushed DOWN, shared token cancels
+    pair_branches = torch.tensor(
+        [
+            [0, 0, 1, 5],  # winner at prompt_len=2: pos 0 -> 1, pos 1 -> 5
+            [0, 0, 2, 5],  # loser at prompt_len=2: pos 0 -> 2, pos 1 -> 5 (shared)
+        ],
+        dtype=torch.long,
+    )
+    pair_logits = torch.zeros((2, 8), requires_grad=True)
+    pair_loss, _ = cmpo_loss(
+        [pair_logits],
+        None,
+        pair_branches,
+        [torch.tensor([0, 1])],
+        torch.tensor([[1.0, 0.0]]),
+        prompt_len=2,
+        group_size=2,
+        tau=0.5,
+        beta=0.0,
+    )
+    pair_loss.backward()
+    assert pair_logits.grad[0, 1].item() < -0.1  # winner token logit pushed UP
+    assert pair_logits.grad[0, 2].item() > 0.1   # loser token logit pushed DOWN
+    assert torch.allclose(pair_logits.grad[1], torch.zeros(8), atol=1e-6)  # shared token cancels
+
+    # Mode-seeking tie-break picks highest log-prob winner (no gradient on unchosen tied winner)
     tied_branches = torch.zeros((4, 6), dtype=torch.long)
     tied_branches[0, 3:] = 1
     tied_branches[1, 3:] = 2
     tied_logits = torch.zeros((3, 8))
     tied_logits[:, 2] = 5.0  # branch 1 has much higher log-prob than branch 0
-    _, m_tied = cmpo_loss(
+    tied_logits.requires_grad_(True)
+    tied_loss, _ = cmpo_loss(
         [tied_logits],
         [tied_logits.detach()],
         tied_branches,
@@ -85,15 +112,75 @@ def test_cmpo_loss_gibbs_weights_and_exact_kl():
         group_size=4,
         beta=0.0,
     )
-    # Breakthrough alpha = 1.0 - 0.5 = 0.5; selected mode is token 2 (nll ~ 0.05) -> ce_loss << 1.0
-    assert m_tied["ce_loss"] < 0.1
+    tied_loss.backward()
+    assert tied_logits.grad[0, 2].item() < -0.1  # chosen winner token 2 pushed UP
+    assert tied_logits.grad[0, 1].item() == pytest.approx(0.0, abs=1e-6)  # unchosen tied winner 1 untouched
+    assert tied_logits.grad[0, 0].item() > 0.1   # loser token 0 pushed DOWN
 
-    # Low-spread no-solve group gets proportionally tiny CE loss (no /std blowup)
-    logits_bad = [torch.randn(3, vocab)]
-    b6 = torch.randint(0, vocab, (6, 9))
-    _, m_bad = cmpo_loss(logits_bad, logits_bad, b6, [torch.tensor([0, 1, 2])], torch.tensor([[0.1, 0.1, 0.1, 0.1, 0.1, 0.0]]), prompt_len=3, group_size=6, beta=0.0)
-    _, m_win = cmpo_loss(logits_bad, logits_bad, b6, [torch.tensor([0, 1, 2])], torch.tensor([[1.0, 0.1, 0.1, 0.1, 0.1, 0.1]]), prompt_len=3, group_size=6, beta=0.0)
-    assert m_win["ce_loss"] > 10.0 * m_bad["ce_loss"]
+    # Reward-gap weighting avoids /std blowup on low-spread all-wrong groups (9x ratio)
+    logits_bad = [torch.zeros(3, vocab)]
+    b6 = torch.zeros((6, 9), dtype=torch.long)
+    for g in range(6):
+        b6[g, 3] = g + 1  # distinct tokens at mask pos 0
+    _, m_bad = cmpo_loss(
+        logits_bad,
+        logits_bad,
+        b6,
+        [torch.tensor([0, 1, 2])],
+        torch.tensor([[0.1, 0.1, 0.1, 0.1, 0.1, 0.0]]),
+        prompt_len=3,
+        group_size=6,
+        beta=0.0,
+    )
+    _, m_win = cmpo_loss(
+        logits_bad,
+        logits_bad,
+        b6,
+        [torch.tensor([0, 1, 2])],
+        torch.tensor([[1.0, 0.1, 0.1, 0.1, 0.1, 0.1]]),
+        prompt_len=3,
+        group_size=6,
+        beta=0.0,
+    )
+    assert m_win["ce_loss"] == pytest.approx(9.0 * m_bad["ce_loss"], rel=1e-5)
+
+    # Margin saturation: once winner comfortably beats loser over ref, loss & grad shrink toward 0
+    sat_ref = torch.zeros((2, 8))
+    sat_theta = torch.zeros((2, 8))
+    sat_theta[:, 1] = 10.0
+    sat_theta[:, 2] = -10.0
+    sat_theta.requires_grad_(True)
+    sat_loss, m_sat = cmpo_loss(
+        [sat_theta],
+        [sat_ref],
+        pair_branches,
+        [torch.tensor([0, 1])],
+        torch.tensor([[1.0, 0.0]]),
+        prompt_len=2,
+        group_size=2,
+        tau=0.5,
+        beta=0.0,
+    )
+    sat_loss.backward()
+    assert m_sat["ce_loss"] < 1e-4
+    assert sat_theta.grad.norm().item() < 1e-4
+
+    # Identical masked tokens (even if unmasked downstream differs): safe zero loss without grad
+    same_mask_branches = torch.zeros((4, 6), dtype=torch.long)
+    same_mask_branches[0, 5] = 3  # differs only outside mask_positions [0, 1]
+    zero_loss, m_zero = cmpo_loss(
+        [torch.zeros((2, 8), requires_grad=True)],
+        [torch.zeros((2, 8))],
+        same_mask_branches,
+        [torch.tensor([0, 1])],
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+        prompt_len=3,
+        group_size=4,
+        beta=0.05,
+    )
+    assert zero_loss.item() == 0.0
+    assert not zero_loss.requires_grad
+    assert m_zero == {"loss": 0.0, "ce_loss": 0.0, "kl": 0.0, "margin": 0.0}
 
 
 def test_select_counterfactual_mask_block_and_full():
