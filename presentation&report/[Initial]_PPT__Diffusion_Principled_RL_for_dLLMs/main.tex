@@ -174,29 +174,65 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 
 % --- Main content ---
 
-% Example slide: use \pause to sequentially unveil content
-\begin{frame}{Why diffusion LLMs?}
-\begin{itemize}
-    \item \textbf{Breaks Autoregressive Bottlenecks:} Avoids rigid left-to-right $O(L)$ sequential dependencies:
-    \begin{equation*}
-        p_{\text{AR}}(y \mid x) = \prod_{k=1}^L p(y^k \mid x, y^{<k}) \quad \text{}
-    \end{equation*}
-
-    \item \textbf{Bidirectional Global Context:} Every token conditions on both past and future context simultaneously via iterative denoising:
-    \begin{equation*}
-        [\text{M}, y^{1}, M, y^{3}, \dots, y^{L}] \;\xrightarrow{\quad \text{denoise} \quad} \; y \quad \text{}
-    \end{equation*}
-
-    \item \textbf{Flexible \& Parallel Decoding:} Generates sequences in sub-linear steps ($K \ll L$) and natively supports tasks requiring holistic consistency (e.g., planning, infilling).
-
-\end{itemize}
-
+% Slide 2 - Presentation Outline
+\begin{frame}{Presentation Outline}
+\footnotesize
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+    \textbf{Paper Analysis \& Reproduction}
+    \vspace{0.05cm}
+    \begin{itemize}
+        \setlength{\itemsep}{2pt}
+        \item[(a)] \textbf{Problem Statement \& Motivation:} Why dLLMs, discrete masking, \& ELBO.
+        \item[(b)] \textbf{Gaps Addressed:} GRPO \& why causal/proxy RL fails on dLLMs.
+        \item[(c)] \textbf{Problem Formulation:} KL-regularized RLVR for dLLMs.
+        \item[(d)] \textbf{Algorithm:} Sequence-level ESPO \& $k_2$ KL.
+        \item[(e)] \textbf{Theory:} Variational validity \& variance control.
+        \item[(f)] \textbf{Experiments:} Paper results \& \texttt{SDAR-1.7B} replication.
+    \end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+    \textbf{Project Extensions \& Novel Contributions}
+    \vspace{0.05cm}
+    \begin{itemize}
+        \setlength{\itemsep}{2pt}
+        \item[(g)] \textbf{Extensions Done:} Block-diffusion ESPO, SFT warm-start, \& efficiency analysis.
+        \item[(h)] \textbf{New Algorithms:} CMPO (Counterfactual Mask-Branching Policy Optimization).
+        \item[(i)] \textbf{New Experimental Results:} Sudoku, Countdown, GSM8K \& regime analysis.
+    \end{itemize}
+\end{column}
+\end{columns}
 \end{frame}
 
-\begin{frame}{}
+% Slide 3 - Why Diffusion LLMs? ((a) Problem Statement & Motivation)
+\begin{frame}{Why Diffusion LLMs?}
+\framesubtitle{(a) Problem Statement \& Motivation}
+\footnotesize
+\begin{itemize}
+    \setlength{\itemsep}{1pt}
+    \item \textbf{Problem Statement:} How do we apply principled Reinforcement Learning (RLVR) to non-autoregressive dLLMs to unlock complex reasoning and planning?
+    \item \textbf{Breaks Autoregressive Bottlenecks:} Avoids rigid left-to-right $O(L)$ sequential dependencies:
+    \vspace{-0.15cm}
+    \begin{equation*}
+        p_{\text{AR}}(y \mid x) = \prod_{k=1}^L p(y^k \mid x, y^{<k})
+    \end{equation*}
+    \vspace{-0.2cm}
+    \item \textbf{Bidirectional Global Context:} Every token conditions on both past and future context simultaneously via iterative denoising:
+    \vspace{-0.15cm}
+    \begin{equation*}
+        [\text{M}, y^{1}, \text{M}, y^{3}, \dots, y^{L}] \;\xrightarrow{\quad \text{denoise} \quad} \; y
+    \end{equation*}
+    \vspace{-0.2cm}
+    \item \textbf{Flexible \& Parallel Decoding:} Generates sequences in sub-linear steps ($K \ll L$) and natively supports tasks requiring holistic consistency (e.g., planning, infilling).
+\end{itemize}
+\end{frame}
+
+% Slide 4 - Iterative Denoising in Masked dLLMs ((a) Problem Statement & Motivation)
+\begin{frame}{Iterative Denoising in Masked dLLMs}
+\framesubtitle{(a) Problem Statement \& Motivation}
     \begin{figure}
         \centering
-        \includegraphics[width=0.65\linewidth]{LLaDA_sampling.png}
+        \includegraphics[width=0.54\linewidth]{LLaDA_sampling.png}
         \caption{Sampling in LLaDA\textsuperscript{1}}
         \label{fig:sampling_LLaDA}
     \end{figure}
@@ -208,9 +244,9 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
     \end{flushleft}
 \end{frame}
 
-
-% Slide - Forward Diffusion Process
+% Slide 5 - Forward Diffusion Process ((a) Problem Statement & Motivation --- dLLM Preliminaries)
 \begin{frame}[shrink=10]{Forward Process: Discrete Masking}
+\framesubtitle{(a) Problem Statement \& Motivation --- dLLM Preliminaries}
 \begin{itemize}
     \item \textbf{Forward Noising:} Corrupts clean text $y$ by independently replacing tokens with a special mask token $\text{M}$ as time progresses ($t \in [0, 1]$):
     \begin{equation*}
@@ -230,9 +266,10 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{itemize}
 \end{frame}
 
-% Slide - 3
-% Slide - 3
+% Slide 6 - Training dLLMs: The ELBO Objective ((a) Problem Statement & Motivation --- dLLM Preliminaries)
 \begin{frame}{Training dLLMs: The ELBO Objective}
+\framesubtitle{(a) Problem Statement \& Motivation --- dLLM Preliminaries}
+\small
 \begin{itemize}
     \item \textbf{Continuous-Time ELBO:} Direct likelihood is intractable; dLLMs optimize a lower bound over $t \in [0, 1]$:
     \begin{equation*}
@@ -248,8 +285,31 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{itemize}
 \end{frame}
 
-% Slide 1: Why Autoregressive RL Fails for dLLMs
-\begin{frame}{RL in dLLMs}
+% Slide 7 - GRPO in Detail ((b) Gaps Addressed --- Autoregressive RL Baseline)
+\begin{frame}[shrink=5]{GRPO: Group Relative Policy Optimization}
+\framesubtitle{(b) Gaps Addressed --- Autoregressive RL Baseline}
+\small
+\begin{itemize}
+    \item \textbf{Critic-Free Policy Gradient:} Drops PPO's learned value network by sampling a group of $G$ candidate outputs $\{y^{(1)}, \dots, y^{(G)}\}$ per prompt $x$ and scoring them with a task verifier $\{r_1, \dots, r_G\}$.
+
+    \item \textbf{Group-Relative Advantage:} Normalize each rollout against its peers:
+    \begin{equation*}
+        \hat{A}^{(i)} = \frac{r_i - \operatorname{mean}(\{r_j\}_{j=1}^G)}{\operatorname{std}(\{r_j\}_{j=1}^G) + \delta}
+    \end{equation*}
+
+    \item \textbf{Clipped Surrogate + Reference KL:} Update autoregressive tokens using ratio $\rho_k^{(i)} = \frac{\pi_\theta(y_k^{(i)} \mid x, y_{<k}^{(i)})}{\pi_{\theta_{\text{old}}}(y_k^{(i)} \mid x, y_{<k}^{(i)})}$:
+    \begin{equation*}
+    \begin{aligned}
+        \mathcal{J}_{\text{GRPO}}(\theta) &= \mathbb{E}\!\left[\frac{1}{G}\sum_{i=1}^G \frac{1}{|y^{(i)}|}\sum_{k=1}^{|y^{(i)}|} \min\!\left(\rho_k^{(i)} \hat{A}^{(i)},\, \operatorname{clip}(\rho_k^{(i)}, 1-\epsilon, 1+\epsilon)\hat{A}^{(i)}\right)\right] \\
+        &\quad - \beta\,\mathbb{KL}(\pi_\theta \,\|\, \pi_{\text{ref}})
+    \end{aligned}
+    \end{equation*}
+\end{itemize}
+\end{frame}
+
+% Slide 8 - RL in dLLMs ((b) Gaps Addressed)
+\begin{frame}{RL in dLLMs: Gaps Addressed}
+\framesubtitle{(b) Gaps Addressed}
 \fontsize{8.0}{8.5}\selectfont
 
 \begin{itemize}
@@ -267,13 +327,29 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{itemize}
 
 \begin{center}
-    \includegraphics[height=0.40\textheight]{token_level_elbo.png}
+    \includegraphics[height=0.28\textheight]{token_level_elbo.png}
 \end{center}
 
 \end{frame}
 
-% Slide 2: Moving to the Sequence Level
+% Slide 9 - RLVR Problem Formulation for dLLMs ((c) Problem Formulation)
+\begin{frame}{Problem Formulation: RLVR for Masked dLLMs}
+\framesubtitle{(c) Problem Formulation}
+\small
+\begin{itemize}
+    \setlength{\itemsep}{4pt}
+    \item \textbf{KL-Regularized RLVR Objective:} Given prompt $x \sim \mathcal{D}$, masked dLLM policy $\pi_\theta(y \mid x)$, frozen reference $\pi_{\text{ref}}$, and verifiable reward $r(x, y) \in [0, 1]$:
+    \begin{equation*}
+        \max_{\theta}\; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot \mid x)} \big[ r(x, y) \big] - \beta \, \mathbb{KL}\!\left(\pi_\theta(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x)\right)
+    \end{equation*}
+    \item \textbf{Variational Sequence Surrogate:} Because exact $\log \pi_\theta(y \mid x)$ is intractable, optimize using the low-variance sequence-level ELBO $\mathcal{L}'_\theta(y \mid x) \le \log \pi_\theta(y \mid x)$ as a holistic sequence score.
+    \item \textbf{Critic-Free Credit Assignment:} Sample a group of $G$ rollouts $\{y^{(1)}, \dots, y^{(G)}\}$ per prompt and score each with group-relative advantage $\hat{A}^{(i)}$, avoiding a learned value network.
+\end{itemize}
+\end{frame}
+
+% Slide 9 - ESPO: Sequence-Level Policy Optimization ((d) Algorithm)
 \begin{frame}[shrink=5]{ESPO: Sequence-Level Policy Optimization}
+\framesubtitle{(d) Algorithm}
 \small
 \begin{itemize}
     \item \textbf{Whole Sequence as a Single Action:}
@@ -296,75 +372,199 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{itemize}
 \end{frame}
 
-% Slide 3: The Big Idea & Stabilization (The Takeaway)
-\begin{frame}{The Big Idea: Principled \& Stable RL}
+% Slide 10 - ESPO: Training Loop & k2 KL Regularization ((d) Algorithm)
+\begin{frame}{ESPO: Training Loop \& $k_2$ KL Regularization}
+\framesubtitle{(d) Algorithm}
+\small
+\textbf{One ESPO Optimization Step (per batch of $P$ prompts):}
+\vspace{0.05cm}
+\begin{enumerate}
+    \setlength{\itemsep}{3pt}
+    \item Sample $G$ full rollouts $\{y^{(i)}\}_{i=1}^G$ per prompt $x$ from $\pi_{\theta_{\text{old}}}$.
+    \item Score rollouts with the verifiable task reward $r_i$ and compute per-prompt group advantages $\hat{A}^{(i)}$.
+    \item Estimate sequence ELBO $\mathcal{L}_\theta(y^{(i)} \mid x)$ via $K$ Monte Carlo random masks (and similarly for $\pi_{\theta_{\text{old}}}$ and $\pi_{\text{ref}}$).
+    \item Optimize the clipped sequence-level surrogate minus a $k_2$ KL penalty:
+    \begin{equation*}
+        \mathbb{KL}_{k_2} = \mathbb{E}_y \!\left[ \frac{1}{2} \big( \mathcal{L}_\theta(y \mid x) - \mathcal{L}_{\text{ref}}(y \mid x) \big)^2 \right]
+    \end{equation*}
+\end{enumerate}
+\end{frame}
+
+% Slide 11 - Theoretical Foundations of ESPO ((e) Theory)
+\begin{frame}{Theoretical Foundations of ESPO}
+\framesubtitle{(e) Theory}
 \small
 \begin{itemize}
-    \item \textbf{Respect the Model's Nature:}
-    Do not force non-causal models into causal token actions. The ELBO is only mathematically guaranteed as a \textbf{sequence-level} bound ($\mathcal{L}_\theta \le \log \pi_\theta$).
+    \setlength{\itemsep}{6pt}
+    \item \textbf{Sequence-Level Variational Validity:}
+    The ELBO inequality $\mathcal{L}_\theta(y \mid x) \le \log \pi_\theta(y \mid x)$ holds \emph{only} at the sequence level; decomposing it into per-token causal ratios violates the bound and introduces unbounded policy-gradient bias.
 
-    \item \textbf{Stable $k_2$ KL Regularization:}
-    Replace standard exponential $k_3$ KL (which diverges at sequence scale) with the polynomial, unbiased $k_2$ MSE-style estimator:
-    \begin{equation*}
-        \mathbb{KL}_{k_2} = \mathbb{E}_y \left[ \frac{1}{2} \left( \mathcal{L}_\theta(y \mid x) - \mathcal{L}_{\text{ref}}(y \mid x) \right)^2 \right]
-    \end{equation*}
+    \item \textbf{Variance \& Ratio Control:}
+    Unnormalized ELBO differences scale as $O(L)$, causing exponential importance-ratio blow-up $\exp(\Delta\mathcal{L}) \sim O(e^L)$; dividing by $1/L$ stabilizes ratios, while exact-count masking $\mathcal{L}'_\theta$ eliminates binomial sampling noise.
 
-    \item \textbf{The Core Takeaway:}
-    Pairing \textbf{sequence-level actions} + \textbf{length-normalized ELBO} + \textbf{$k_2$ KL} yields stable convergence and huge gains in global planning (e.g., $+60\%$ in Sudoku/Countdown).
+    \item \textbf{Unbiased Polynomial $k_2$ KL Estimator:}
+    Under noisy Monte Carlo ELBO estimates, exponential $k_3$ KL ($\exp(\Delta) - \Delta - 1$) diverges at sequence scale; the polynomial $k_2$ estimator is non-negative, bounded in variance, and preserves unbiased gradient direction.
 \end{itemize}
 \end{frame}
 
-% Slide - 4
-\begin{frame}{Results using ESPO}
+% Slide 12 - Paper Results ((f) Experiments)
+\begin{frame}{Paper Results: LLaDA \& Dream Benchmarks}
+\framesubtitle{(f) Experiments}
 \begin{center}
-    \includegraphics[height=0.40\textheight]{results_1.png}
-    \includegraphics[height=0.50\textheight]{results_2.png}
+    \includegraphics[height=0.34\textheight]{results_1.png}
+    \vspace{0.05cm}
+    \includegraphics[height=0.40\textheight]{results_2.png}
 \end{center}
 \end{frame}
 
-% Slide 
-\begin{frame}{What we will 'try' to do}
-    \begin{itemize}
-        \item[-] Improve the RL objective (and other training dynamics) to get the same or better reward in \textit{fewer} steps.
-        \item[-] \textit{Better} math accuracy gains.
-        \item[-] Cold-start SFT before going into RL phase.
-    \end{itemize}
+% Slide 13 - Our Setup ((f) Experiments --- Reproduction)
+\begin{frame}{Our Setup: Model \& Experimental Stack}
+\framesubtitle{(f) Experiments --- Reproduction}
+\small
+\begin{itemize}
+    \item \textbf{Backbone Model:} \texttt{JetLM/SDAR-1.7B-Chat} (block diffusion built on Qwen3-1.7B; block lengths $B \in \{4, 32\}$).
+    \item \textbf{How It Generates:} Blocks proceed left-to-right with KV cache; masked diffusion runs in parallel inside each block.
+    \item \textbf{Training Stack:} LoRA ($r{=}64, \alpha{=}64$), exact block-causal ELBO masks, and \texttt{disable\_adapter()} for $\pi_{\text{ref}}$.
+    \item \textbf{RLVR Benchmarks:} 4$\times$4 Sudoku ($n{=}500$), Countdown ($n{=}256$), and GSM8K ($n{=}1{,}319$) on RTX 5090 / 5060 Ti / L4.
+\end{itemize}
 \end{frame}
 
-% Slide - 3
-% --- Bibliography slide ---
+% Slide 14 - ESPO Replication (Countdown & GSM8K) ((f) Experiments --- Reproduction)
+\begin{frame}{ESPO Replication: Countdown \& GSM8K}
+\framesubtitle{(f) Experiments --- Reproduction}
+\small
+\begin{itemize}
+    \item \textbf{Countdown ($5.9\% \to 48.8\%$):} Zero-SFT ESPO climbs steadily over 500 steps ($26\,\text{GB}$ VRAM, $6.8\,\text{h}$ on RTX 5090).
+    \item \textbf{GSM8K ($66.0\% \to 68.6\%$):} Clean $+2.6\%$ gain across all $1{,}319$ test problems in $250$ steps.
+\end{itemize}
+\vspace{0.1cm}
+\begin{center}
+    \includegraphics[width=0.98\linewidth]{espo_countdown_gsm8k.png}
+\end{center}
+\end{frame}
 
-% \begin{frame}{References}
-% \begin{thebibliography}{10}
-% \beamertemplatearticlebibitems
-% {\small
+% Slide 15 - ESPO Replication (Sudoku) ((f) Experiments --- Reproduction)
+\begin{frame}{ESPO Replication: 4$\times$4 Sudoku \& Cold-Start SFT}
+\framesubtitle{(f) Experiments --- Reproduction}
+\small
+\begin{itemize}
+    \item \textbf{Zero-SFT Floor:} Base 1.7B copies the 1-shot grid ($0.4\%$ exact solve); 800 ESPO steps plateau at $26.5\%$ empty-cell.
+    \item \textbf{Cold-Start SFT + ESPO:} 120 SFT steps lift empty-cell to $66.4\%$; 500 ESPO steps add $+1.8\%$ ($68.2\%$ / $30.4\%$ exact in $4\text{h}\,38\text{m}$).
+\end{itemize}
+\vspace{0.1cm}
+\begin{center}
+    \includegraphics[width=0.98\linewidth]{espo_sudoku_sft.png}
+\end{center}
+\end{frame}
 
-% \bibitem{Paper1}
-% Paper 1 Title.
-% \newblock Paper 1 Authors. \\
-% {\it Journal Name} Edition, Year.
+% Slide 16 - Project Extensions Overview ((g) Extensions Done as Part of the Project)
+\begin{frame}{Project Extensions Overview}
+\framesubtitle{(g) Extensions Done as Part of the Project}
+\footnotesize
+\begin{itemize}
+    \setlength{\itemsep}{3pt}
+    \item \textbf{Block-Diffusion ESPO Implementation:} Ported ESPO to semi-autoregressive block diffusion (\texttt{SDAR-1.7B-Chat}, $B \in \{4, 32\}$) with exact block-causal ELBO masks, LoRA ($r{=}64$), and zero-copy \texttt{disable\_adapter()} reference policy.
+    \item \textbf{Cold-Start SFT Warm-Start for 1.7B Sudoku:} Diagnosed base 1.7B's 1-shot grid-copying floor ($0.4\%$ exact) and added a 120-step SFT warm-start ($21.7\% \to 66.4\%$) to unlock RL exploration.
+    \item \textbf{Novel Single-Pass RL Algorithm (CMPO):} Designed \emph{Counterfactual Mask-Branching Policy Optimization} to replace ESPO's $P \times G \times K$ ELBO passes with 1 forward pass per active prompt ($\sim 0.3\text{--}0.6\,\text{s/update}$, $7\text{--}10\,\text{GB}$ VRAM).
+    \item \textbf{Cross-Benchmark Regime Analysis:} Evaluated ESPO vs.\ CMPO across Sudoku, Countdown, and GSM8K to identify when local counterfactual branching excels vs.\ full-sequence ESPO.
+\end{itemize}
+\end{frame}
 
-% \bibitem{Paper 2}
-% Paper 2 Title.
-% \newblock Paper 2 Authors.\\
-% arXiv:1234.56789.
-% }
-% \end{thebibliography}
-% \end{frame}
+% Slide 17 - Introducing CMPO ((h) New Results and Algorithms)
+\begin{frame}[shrink=5]{CMPO: Counterfactual Mask-Branching Policy Optimization}
+\framesubtitle{(h) New Results and Algorithms}
+\small
+\begin{itemize}
+    \item \textbf{Motivation:} ESPO runs expensive multi-pass ELBO evaluations across all $P \times G$ rollouts ($\sim 21\text{--}90\,\text{s}$ per update).
+    \item \textbf{Counterfactual Mask-Branching:} Generate $1$ base rollout per prompt, mask $\sim 12$ uncertain tokens into one shared state $z$, and sample $G$ counterfactual branches from $z$.
+    \item \textbf{Single-Pass Gibbs Objective + Exact Vocabulary KL:}
+    \begin{equation*}
+    \begin{aligned}
+        \mathcal{L}_{\text{CMPO}} &= -\frac{1}{P_{\text{act}}} \sum_{p=1}^{P_{\text{act}}} \sum_{g=1}^{G} w_{p,g} \left(\frac{1}{|M_p|}\sum_{i \in M_p} \log \pi_\theta(y_{p,i}^{(g)} \mid z_p)\right) \\
+        &\quad + \frac{\beta}{P_{\text{act}}} \sum_{p=1}^{P_{\text{act}}} \mathbb{KL}_{\text{vocab}}\!\left(\pi_\theta(\cdot \mid z_p) \,\|\, \pi_{\text{ref}}(\cdot \mid z_p)\right)
+    \end{aligned}
+    \end{equation*}
+    where $w_{p,g} = \operatorname{softmax}(\hat{A}_{p,g} / \tau)$ --- requiring only \textbf{1 forward pass per active prompt} ($\sim 0.3\text{--}0.6\,\text{s}$ update, $7\text{--}10\,\text{GB}$ VRAM).
+\end{itemize}
+\end{frame}
 
-% --- Thank you slide ---
+% Slide 18 - CMPO Step-by-Step Algorithm ((h) New Results and Algorithms)
+\begin{frame}{CMPO: Step-by-Step Algorithm}
+\framesubtitle{(h) New Results and Algorithms}
+\scriptsize
+\textbf{One Optimization Step (per batch of $P$ prompts):}
+\vspace{-0.05cm}
+\begin{enumerate}
+    \setlength{\itemsep}{2pt}
+    \setlength{\parskip}{0pt}
+    \item \textbf{Base Rollout:} Sample $1$ base completion $y_p^{\text{base}}$ per prompt $x_p$ with per-token confidences $c_{p,i}$ \emph{(vs.\ ESPO generating $G$ full rollouts from scratch)}.
+    \item \textbf{Mask \& Fork:} Pick one active block $b^*$ and mask $15\text{--}65\%$ of its tokens into $M_p$ ($70\%$ lowest-$c_{p,i}$, $30\%$ random) to form shared state $z_p$ \emph{(targeting uncertain decisions rather than random full-sequence masks)}.
+    \item \textbf{Counterfactual Branching:} Denoise $G$ branches $\{y_p^{(g)}\}_{g=1}^G$ from the \emph{same} $z_p$ \emph{(comparing alternatives from identical context for cleaner credit assignment)}.
+    \item \textbf{Score \& Filter:} Score branches with the task verifier ($r_{p,g}$) and drop zero-variance prompts, keeping $P_{\text{act}} \le P$ active prompts \emph{(no wasted updates when all branches tie)}.
+    \item \textbf{Single-Pass Update:} Evaluate $\pi_\theta(\cdot\mid z_p)$ and frozen $\pi_{\text{ref}}(\cdot\mid z_p)$ \textbf{once} per active prompt, weight branch log-probs by $w_{p,g}=\operatorname{softmax}(\hat{A}_{p,g}/\tau)$ plus exact $\mathbb{KL}_{\text{vocab}}$ \emph{(replacing ESPO's $P \times G \times K$ Monte Carlo ELBO passes with $P_{\text{act}}$ passes)}.
+\end{enumerate}
+\end{frame}
 
-% \begin{frame}
-% \begin{center}
-% {\large\color{titleText} Thank you for listening!}
-% \vspace{1cm}
+% Slide 19 - CMPO Results: Sudoku ((i) New Experimental Results)
+\begin{frame}{CMPO Results: 4$\times$4 Sudoku}
+\framesubtitle{(i) New Experimental Results}
+\small
+\begin{itemize}
+    \item \textbf{Strong Accuracy Win:} $65.7\% \to \mathbf{83.4\%}$ empty-cell accuracy (exceeding Dream-7B + ESPO's $71.7\%$); exact solve peaks at $\mathbf{50.8\%}$ ($+23.2\%$).
+    \item \textbf{$\sim$7$\times$ Faster Wall-Clock:} Reaches peak in $\sim 27\,\text{min}$ ($8.2\,\text{s/step}$ on L4 vs.\ ESPO's $278\,\text{min}$).
+\end{itemize}
+\vspace{0.02cm}
+\begin{center}
+    \includegraphics[width=0.92\linewidth]{cmpo_vs_espo_sudoku.png}
+\end{center}
+\end{frame}
 
-% Sara Venkatraman \\[1em]
-% skv24@cornell.edu \\
-% https://sara-venkatraman.github.io
-% \end{center}
-% \end{frame}
+% Slide 20 - CMPO Results: Countdown & GSM8K ((i) New Experimental Results)
+\begin{frame}{CMPO Results: Countdown \& GSM8K}
+\framesubtitle{(i) New Experimental Results}
+\small
+\begin{itemize}
+    \item \textbf{Countdown:} Zero-SFT peaks at $27.0\%$ before plateauing at $25.0\%$ (ESPO reaches $48.8\%$); SFT warmstart collapses ($28.5\% \to 2.7\%$).
+    \item \textbf{GSM8K:} Jumps $57.5\% \to 66.8\%$ by step 100 ($+9.2\%$), then drifts down to $65.4\%$ by step 250.
+\end{itemize}
+\vspace{0.1cm}
+\begin{center}
+    \includegraphics[width=0.98\linewidth]{cmpo_countdown_gsm8k.png}
+\end{center}
+\end{frame}
 
-% --- Presentation ends here ---
+% Slide 21 - Hypothesis: Why CMPO Worked on Sudoku & Failed Elsewhere ((i) New Experimental Results)
+\begin{frame}[shrink=5]{Why CMPO Excelled on Sudoku \& Struggled Elsewhere}
+\framesubtitle{(i) New Experimental Results}
+\small
+\begin{itemize}
+    \item \textbf{Fixed Position vs.\ Variable Alignment:} In Sudoku, grid cell $(r,c)$ sits at a fixed token index, so cross-branch weighting aligns cleanly; in free-form math, different expressions shift token positions and blur syntax.
+    \item \textbf{Dense vs.\ Sparse Rewards:} Sudoku gives dense fractional credit ($[0,1]$ per cell); Countdown/GSM8K give sparse $\{0, 0.1, 1\}$ rewards, so $\hat{A}/\operatorname{std}(r)$ amplifies noisy updates on all-wrong groups.
+    \item \textbf{Short Single-Block Horizon vs.\ Multi-Block Drift:} A 4$\times$4 grid spans $\sim 1$ block ($32$ tokens), giving direct credit to every edit; 256-token math only trains the forked block while downstream tokens regenerate.
+    \item \textbf{Takeaway:} Local counterfactual branching excels on structured, dense-reward tasks; free-form long-horizon search favors full-sequence ESPO.
+\end{itemize}
+\end{frame}
+
+% Slide 22 - Summary Table ((i) New Experimental Results)
+\begin{frame}{Summary: ESPO vs.\ CMPO Across Benchmarks}
+\framesubtitle{(i) New Experimental Results}
+\centering
+\resizebox{\linewidth}{!}{%
+\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{@{}lccc@{}}
+\hline
+\textbf{Benchmark (\texttt{SDAR-1.7B})} & \textbf{ESPO Accuracy} & \textbf{CMPO Accuracy} & \textbf{CMPO Speed / VRAM} \\
+\hline
+4$\times$4 Sudoku (SFT $\to$ RL) & $66.4\% \to 68.2\%$ ($30.4\%$ exact) & $\mathbf{65.7\% \to 83.4\%}$ ($\mathbf{50.8\%}$ exact) & $0.33\,\text{s}$ ($\sim 7\times$ faster) \\
+Countdown ($n{=}256$) & $5.9\% \to \mathbf{48.8\%}$ & $10.2\% \to 27.0\%$ (SFT: $2.7\%$) & $0.46\,\text{s}$ ($\sim 9\,\text{GB}$ VRAM) \\
+GSM8K ($n{=}1{,}319$) & $66.0\% \to \mathbf{68.6\%}$ & $57.5\% \to 66.8\% \to 65.4\%$ & $0.29\,\text{s}$ ($\sim 7\,\text{GB}$ VRAM) \\
+\hline
+\end{tabular}%
+}
+
+\vspace{0.55cm}
+{\large\color{titleText} Thank you for listening!} \\
+{\scriptsize Team: We got Latent! --- Abdul Kadir Nalawala \& Mohd.\ Zeeshan}
+\end{frame}
 
 \end{document}
