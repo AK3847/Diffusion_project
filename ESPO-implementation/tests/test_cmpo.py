@@ -350,17 +350,63 @@ def test_solve_countdown_3_finds_valid_expression():
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from espo.tasks import score_completion
-    from sft_countdown import format_countdown_target, solve_countdown_3
+    from sft_countdown import (
+        format_countdown_reasoning,
+        format_countdown_target,
+        solve_countdown_3,
+        solve_countdown_3_steps,
+    )
 
     cases = [
         ([12, 5, 3], 57),
         ([8, 2, 4], 10),
         ([9, 3, 2], 5),
         ([10, 4, 2], 7),
+        ([30, 100, 93], 23),
+        ([83, 18, 75], 10),
     ]
     for nums, target in cases:
-        expr = solve_countdown_3(nums, target)
-        assert expr is not None
-        text = format_countdown_target(nums, target, expr)
+        sol = solve_countdown_3_steps(nums, target)
+        assert sol is not None
+        assert solve_countdown_3(nums, target) == sol["expr"]
+        text = format_countdown_target(nums, target, sol["expr"])
         rew, ok = score_completion("countdown", text, {"nums": nums, "target": target})
         assert rew == pytest.approx(1.0) and ok is True
+
+    # Exercise all 5 short varied reasoning styles and verify exact math & score == 1.0
+    rng = random.Random(123)
+    sol = solve_countdown_3_steps([83, 18, 75], 10)
+    assert sol is not None
+    styles_seen = set()
+    for _ in range(30):
+        trace = format_countdown_reasoning([83, 18, 75], 10, sol, rng)
+        rew, ok = score_completion("countdown", trace, {"nums": [83, 18, 75], "target": 10})
+        assert rew == pytest.approx(1.0) and ok is True
+        assert "<reasoning>" in trace and "</reasoning>" in trace and "<answer>" in trace
+        styles_seen.add(trace.splitlines()[1].split()[0])
+    assert len(styles_seen) >= 4
+
+
+def test_cmpo_loss_v1_mode():
+    torch.manual_seed(1)
+    logits_ref = [torch.randn(3, 12)]
+    logits_theta = [(logits_ref[0] * 1.4).detach().requires_grad_(True)]
+    branches = torch.randint(0, 12, (4, 6))
+    rewards = torch.tensor([[1.0, 0.1, 0.1, 0.0]])
+    loss, m = cmpo_loss(
+        logits_theta,
+        logits_ref,
+        branches,
+        [torch.tensor([0, 1, 2])],
+        rewards,
+        prompt_len=3,
+        group_size=4,
+        tau=0.5,
+        beta=0.05,
+        loss_mode="v1",
+    )
+    assert m["ce_loss"] > 0.0
+    assert m["kl"] > 1e-3
+    assert m["margin"] == 0.0
+    loss.backward()
+    assert logits_theta[0].grad is not None and logits_theta[0].grad.norm().item() > 0.0

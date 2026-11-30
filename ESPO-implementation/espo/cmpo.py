@@ -56,6 +56,7 @@ class CMPOConfig:
 
     # CMPO objective
     group_size: int = 6
+    loss_mode: str = "v3"
     tau: float = 0.5
     beta: float = 0.05
     uncertainty_prob: float = 0.7
@@ -168,12 +169,19 @@ def cmpo_loss(
     group_size: int,
     tau: float = 0.5,
     beta: float = 0.05,
+    loss_mode: str = "v3",
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Bounded signed counterfactual preference loss + exact analytical KL over the masked subset M.
+    """Compute CMPO loss + exact analytical KL over the masked subset M.
 
+    Supports:
+        loss_mode="v3": Bounded signed counterfactual preference loss (default).
+        loss_mode="v1": Original Gibbs softmax-weighted CE over all G branches.
     Expects `logits_theta[p]` of shape [M_p, V] computed in ONE backbone pass per prompt,
     `branches` of shape [P * G, total_len], and `rewards` of shape [P, G].
     """
+    if loss_mode not in ("v3", "v1"):
+        raise ValueError(f"Unsupported loss_mode={loss_mode!r}; expected 'v3' or 'v1'.")
+
     num_prompts = len(logits_theta)
     if num_prompts == 0:
         zero = branches.new_zeros((), dtype=torch.float32)
@@ -187,8 +195,6 @@ def cmpo_loss(
     for p in range(num_prompts):
         pos_p = mask_positions[p]
         r_p = rewards[p].float()
-        max_r = r_p.max()
-
         log_p_theta = F.log_softmax(logits_theta[p].float(), dim=-1)  # [M_p, V]
         targets_p = grouped_branches[p, :, prompt_len + pos_p]  # [G, M_p]
         lp_theta_tok = torch.gather(
@@ -198,33 +204,43 @@ def cmpo_loss(
         ).squeeze(-1)  # [G, M_p]
         branch_lp_theta = lp_theta_tok.mean(dim=1)  # [G]
 
-        # Mode-seeking single-winner selection (ties broken by highest current policy log-prob)
-        is_winner = r_p >= (max_r - 1e-6)
-        tie_scores = torch.where(is_winner, branch_lp_theta.detach(), branch_lp_theta.new_full((), float("-inf")))
-        best_g = int(torch.argmax(tie_scores).item())
-
-        loser_mask = (r_p < (max_r - 1e-6)) & (targets_p != targets_p[best_g].unsqueeze(0)).any(dim=1)
-        if not loser_mask.any():
-            continue
-
-        if logits_ref is not None:
-            log_p_ref = F.log_softmax(logits_ref[p].float(), dim=-1)
-            lp_ref_tok = torch.gather(
-                log_p_ref.unsqueeze(0).expand(group_size, -1, -1),
-                dim=-1,
-                index=targets_p.unsqueeze(-1),
-            ).squeeze(-1)
-            delta = branch_lp_theta - lp_ref_tok.mean(dim=1).detach()
+        if loss_mode == "v1":
+            std_p = r_p.std(unbiased=False)
+            adv_p = (r_p - r_p.mean()) / (std_p + 1e-4)
+            weights_p = torch.softmax(adv_p / float(tau), dim=0).detach()
+            ce_p = -(weights_p * branch_lp_theta).sum()
+            ce_terms.append(ce_p)
+            margin_terms.append(ce_p.new_zeros(()))
+            log_p_ref = F.log_softmax(logits_ref[p].float(), dim=-1) if logits_ref is not None else None
         else:
-            log_p_ref = None
-            delta = branch_lp_theta
+            max_r = r_p.max()
+            # Mode-seeking single-winner selection (ties broken by highest current policy log-prob)
+            is_winner = r_p >= (max_r - 1e-6)
+            tie_scores = torch.where(is_winner, branch_lp_theta.detach(), branch_lp_theta.new_full((), float("-inf")))
+            best_g = int(torch.argmax(tie_scores).item())
 
-        loser_idx = torch.nonzero(loser_mask, as_tuple=False).squeeze(-1)
-        reward_gaps = (max_r - r_p[loser_idx]).detach()
-        margins = delta[best_g] - delta[loser_idx]
-        pref_p = (reward_gaps * F.softplus(-margins / float(tau))).mean()
-        ce_terms.append(pref_p)
-        margin_terms.append(margins.detach().mean())
+            loser_mask = (r_p < (max_r - 1e-6)) & (targets_p != targets_p[best_g].unsqueeze(0)).any(dim=1)
+            if not loser_mask.any():
+                continue
+
+            if logits_ref is not None:
+                log_p_ref = F.log_softmax(logits_ref[p].float(), dim=-1)
+                lp_ref_tok = torch.gather(
+                    log_p_ref.unsqueeze(0).expand(group_size, -1, -1),
+                    dim=-1,
+                    index=targets_p.unsqueeze(-1),
+                ).squeeze(-1)
+                delta = branch_lp_theta - lp_ref_tok.mean(dim=1).detach()
+            else:
+                log_p_ref = None
+                delta = branch_lp_theta
+
+            loser_idx = torch.nonzero(loser_mask, as_tuple=False).squeeze(-1)
+            reward_gaps = (max_r - r_p[loser_idx]).detach()
+            margins = delta[best_g] - delta[loser_idx]
+            pref_p = (reward_gaps * F.softplus(-margins / float(tau))).mean()
+            ce_terms.append(pref_p)
+            margin_terms.append(margins.detach().mean())
 
         if beta > 0.0 and log_p_ref is not None:
             p_theta = log_p_theta.exp()
@@ -468,6 +484,7 @@ class CMPOTrainer(ESPOTrainer):
                         group_size=group_size,
                         tau=self.cfg.tau,
                         beta=self.cfg.beta,
+                        loss_mode=self.cfg.loss_mode,
                     )
                     if loss.requires_grad:
                         self.scaler.scale(loss).backward()

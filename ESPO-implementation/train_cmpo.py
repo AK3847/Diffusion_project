@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # CMPO objective
     p.add_argument("--group-size", type=int, default=CMPOConfig.group_size)
+    p.add_argument("--loss-mode", type=str, default=CMPOConfig.loss_mode, choices=["v3", "v1"])
     p.add_argument("--tau", type=float, default=CMPOConfig.tau)
     p.add_argument("--beta", type=float, default=CMPOConfig.beta)
     p.add_argument("--uncertainty-prob", type=float, default=CMPOConfig.uncertainty_prob)
@@ -143,6 +144,7 @@ def main() -> None:
         use_prefix_cache=args.prefix_cache,
         confidence_threshold=conf_thr,
         group_size=args.group_size,
+        loss_mode=args.loss_mode,
         tau=args.tau,
         beta=args.beta,
         uncertainty_prob=args.uncertainty_prob,
@@ -175,7 +177,7 @@ def main() -> None:
         dtype = torch.float32
 
     print(
-        f"Loading {cfg.model_name} on {device} ({dtype}) | CMPO | LoRA={cfg.use_lora} | "
+        f"Loading {cfg.model_name} on {device} ({dtype}) | CMPO ({cfg.loss_mode}) | LoRA={cfg.use_lora} | "
         f"block_diffusion={cfg.block_diffusion} | block_length={cfg.block_length} | "
         f"G={cfg.group_size} | tau={cfg.tau} | beta={cfg.beta} | lr={cfg.lr}"
     )

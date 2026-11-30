@@ -30,12 +30,18 @@ def _apply_frac(a: Fraction, b: Fraction, op: str) -> Optional[Fraction]:
     return None
 
 
-def solve_countdown_3(nums: list[int], target: int) -> Optional[str]:
-    """Find a valid arithmetic expression using all 3 numbers once that equals target."""
+def _fmt_num(val: Fraction) -> str:
+    """Format an exact Fraction cleanly as an integer string or p/q."""
+    return str(val.numerator) if val.denominator == 1 else f"{val.numerator}/{val.denominator}"
+
+
+def solve_countdown_3_steps(nums: list[int], target: int) -> Optional[dict]:
+    """Find a valid 3-number solution with clean intermediate step metadata."""
     if len(nums) != 3:
         return None
     ops = ("+", "-", "*", "/")
     target_f = Fraction(int(target))
+    candidates: list[tuple[tuple[int, int, int, int], dict]] = []
 
     for a, b, c in itertools.permutations([int(x) for x in nums]):
         fa, fb, fc = Fraction(a), Fraction(b), Fraction(c)
@@ -50,7 +56,23 @@ def solve_countdown_3(nums: list[int], target: int) -> Optional[str]:
                         expr = f"{left} {op2} {c}"
                         val = safe_eval_countdown(expr, nums)
                         if val is not None and abs(val - target) < 1e-6:
-                            return expr
+                            v1_s = f"({_fmt_num(ab)})" if ab < 0 else _fmt_num(ab)
+                            rank = (
+                                0 if ab.denominator == 1 else 1,
+                                0 if ab >= 0 else 1,
+                                1 if "/" in (op1, op2) else 0,
+                                len(expr),
+                            )
+                            candidates.append((
+                                rank,
+                                {
+                                    "expr": expr,
+                                    "step1_expr": f"{a} {op1} {b}",
+                                    "step1_val": ab,
+                                    "step2_expr": f"{v1_s} {op2} {c}",
+                                    "unused_num": c,
+                                },
+                            ))
             for op2 in ops:
                 bc = _apply_frac(fb, fc, op2)
                 if bc is None:
@@ -62,8 +84,89 @@ def solve_countdown_3(nums: list[int], target: int) -> Optional[str]:
                     expr = f"{a} {op1} {right}"
                     val = safe_eval_countdown(expr, nums)
                     if val is not None and abs(val - target) < 1e-6:
-                        return expr
+                        v1_s = f"({_fmt_num(bc)})" if bc < 0 else _fmt_num(bc)
+                        rank = (
+                            0 if bc.denominator == 1 else 1,
+                            0 if bc >= 0 else 1,
+                            1 if "/" in (op1, op2) else 0,
+                            len(expr),
+                        )
+                        candidates.append((
+                            rank,
+                            {
+                                "expr": expr,
+                                "step1_expr": f"{b} {op2} {c}",
+                                "step1_val": bc,
+                                "step2_expr": f"{a} {op1} {v1_s}",
+                                "unused_num": a,
+                            },
+                        ))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def solve_countdown_3(nums: list[int], target: int) -> Optional[str]:
+    """Find a valid arithmetic expression using all 3 numbers once that equals target."""
+    sol = solve_countdown_3_steps(nums, target)
+    return None if sol is None else sol["expr"]
+
+
+def _make_wrong_attempt(
+    nums: list[int], target: int, rng: random.Random
+) -> Optional[tuple[str, str, str, str]]:
+    """Sample a plausible wrong 2-step arithmetic attempt (clean ints != target) for backtracking traces."""
+    perms = list(itertools.permutations([int(x) for x in nums]))
+    rng.shuffle(perms)
+    ops = ["+", "-", "*"]
+    target_f = Fraction(int(target))
+
+    for a, b, c in perms[:3]:
+        fa, fb, fc = Fraction(a), Fraction(b), Fraction(c)
+        op1 = rng.choice(ops)
+        op2 = rng.choice(ops)
+        ab = _apply_frac(fa, fb, op1)
+        if ab is None or ab.denominator != 1 or ab < 0:
+            continue
+        res = _apply_frac(ab, fc, op2)
+        if res is not None and res.denominator == 1 and res != target_f:
+            return f"{a} {op1} {b}", _fmt_num(ab), f"{_fmt_num(ab)} {op2} {c}", _fmt_num(res)
     return None
+
+
+def format_countdown_reasoning(nums: list[int], target: int, sol: dict, rng: random.Random) -> str:
+    """Format short, varied, accurate multi-step Countdown reasoning + <answer>."""
+    expr = sol["expr"]
+    s1 = sol["step1_expr"]
+    v1 = _fmt_num(sol["step1_val"])
+    s2 = sol["step2_expr"]
+    unused = sol["unused_num"]
+
+    style = rng.randrange(5)
+    if style == 1:
+        wrong = _make_wrong_attempt(nums, target, rng)
+        if wrong is not None:
+            w_s1, w_v1, w_s2, w_res = wrong
+            body = (
+                f"Target: {target} using {nums}.\n"
+                f"Try {w_s1} = {w_v1}, then {w_s2} = {w_res}, not {target}.\n"
+                f"Instead: {s1} = {v1}, and {s2} = {target}."
+            )
+        else:
+            style = 0
+
+    if style == 0:
+        body = f"We need {target} from {nums}.\nFirst, {s1} = {v1}.\nThen, {s2} = {target}."
+    elif style == 2:
+        body = f"Target is {target} with {nums}.\nNotice {s2} = {target}, and {s1} = {v1}.\nSo {expr} = {target}."
+    elif style == 3:
+        body = f"Step 1: {s1} = {v1}\nStep 2: {s2} = {target}\nExpression: {expr}"
+    elif style == 4:
+        body = f"Combine to get {s1} = {v1}.\nWith {unused}, {s2} = {target}, matching {target}."
+
+    return f"<reasoning>\n{body}\n</reasoning>\n<answer>\n{expr}\n</answer>"
 
 
 def format_countdown_target(nums: list[int], target: int, expr: str) -> str:
@@ -173,16 +276,29 @@ def main() -> None:
         dtype = torch.float32
 
     is_sdar = "sdar" in args.model.lower()
+    all_test = load_task("countdown", split="test")
+    test_keys = {(tuple(sorted(int(x) for x in s.metadata["nums"])), int(s.metadata["target"])) for s in all_test}
+    test_samples = all_test[: args.eval_samples] if args.eval_samples else all_test
+
+    trace_rng = random.Random(args.seed)
     raw_train = load_task("countdown", split="train", num_samples=args.num_train_samples, seed=args.seed)
     solved_pairs: list[tuple[TaskSample, str]] = []
+    excluded_overlap = 0
     for sample in raw_train:
-        expr = solve_countdown_3(sample.metadata["nums"], sample.metadata["target"])
-        if expr is not None:
-            solved_pairs.append((sample, format_countdown_target(sample.metadata["nums"], sample.metadata["target"], expr)))
+        key = (tuple(sorted(int(x) for x in sample.metadata["nums"])), int(sample.metadata["target"]))
+        if key in test_keys:
+            excluded_overlap += 1
+            continue
+        sol = solve_countdown_3_steps(sample.metadata["nums"], sample.metadata["target"])
+        if sol is not None:
+            text = format_countdown_reasoning(sample.metadata["nums"], sample.metadata["target"], sol, trace_rng)
+            solved_pairs.append((sample, text))
     if not solved_pairs:
         raise RuntimeError("No solvable Countdown train samples found.")
 
-    test_samples = load_task("countdown", split="test", num_samples=args.eval_samples, seed=args.seed)
+    print(f"Excluded {excluded_overlap} overlapping train/test keys (0% test leakage). Sample SFT traces:")
+    for idx in range(min(3, len(solved_pairs))):
+        print(f"  [Trace {idx}] {solved_pairs[idx][1]!r}")
 
     model, tokenizer, mask_id = load_mdlm(
         model_name=args.model,
