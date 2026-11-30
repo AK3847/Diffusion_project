@@ -1,1 +1,10 @@
 .DS_store
+
+# ignore latex compilation files
+*.log
+*.aux
+*.synctex.gz
+*.nav
+*.out
+*.snm
+*.toc
