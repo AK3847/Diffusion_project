@@ -1,0 +1,557 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,tabularx,array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing,fit,backgrounds,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[most]{tcolorbox}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{2em}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\M}{\textsc{m}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\elbo}{\mathcal{L}}
+\newcommand{\pold}{\theta_{\mathrm{old}}}
+\newcommand{\pref}{\mathrm{ref}}
+\newcommand{\clip}{\mathrm{clip}}
+
+% ---------- boxes (same as notes 02/03) ----------
+\newtcolorbox{intuition}[1][]{colback=blue!4,colframe=blue!50!black,fonttitle=\bfseries,title={Intuition#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{takeaway}[1][]{colback=green!5!white,colframe=green!40!black,fonttitle=\bfseries,title={Takeaway#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{caveat}[1][]{colback=orange!6!white,colframe=orange!70!black,fonttitle=\bfseries,title={A subtlety#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{mine}[1][]{colback=violet!4!white,colframe=violet!55!black,fonttitle=\bfseries,title={My analysis, not the paper's#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+\newtcolorbox{recipe}[1][]{colback=black!3!white,colframe=black!55,fonttitle=\bfseries,title={#1},breakable,left=4pt,right=4pt,top=3pt,bottom=3pt}
+
+% ---------- token drawing (same palette as notes 02) ----------
+\definecolor{clean}{RGB}{214,230,250}
+\definecolor{fresh}{RGB}{255,214,165}
+\definecolor{maskc}{RGB}{225,225,225}
+\definecolor{promptc}{RGB}{200,200,235}
+\definecolor{good}{RGB}{200,240,200}
+\definecolor{bad}{RGB}{250,205,205}
+\tikzset{
+  tok/.style={draw=black!60,minimum width=0.82cm,minimum height=0.52cm,font=\footnotesize\ttfamily,inner sep=1pt,rounded corners=1pt},
+  tokc/.style={tok,fill=clean},
+  tokn/.style={tok,fill=fresh,draw=orange!80!black,thick},
+  tokm/.style={tok,fill=maskc,text=black!55},
+  tokp/.style={tok,fill=promptc},
+  tokx/.style={draw=none,minimum width=0.82cm,minimum height=0.52cm},
+  box/.style={draw=black!60,rounded corners=3pt,align=center,font=\small,inner sep=4pt,fill=white},
+  arr/.style={-{Stealth[length=2.2mm]},thick,black!70},
+}
+% \tokrow{y}{x-offset}{list of style/text}
+\newcommand{\tokrow}[3]{%
+  \foreach \s/\w [count=\i] in {#3} {\node[\s] at ({#2+\i*0.9},#1) {\w};}}
+
+\title{\textbf{How ESPO Really Works, and What Earlier dLLM-RL Methods Get Wrong}\\[4pt]\large d1, wd1, UniGRPO, Coupled-GRPO, LLaDOU and ESPO side by side}
+\author{Project notes --- ESPO replication}
+\date{30 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Notes~02 build up diffusion LLMs and ESPO from scratch. This note goes one level deeper on the RL side. Its questions are: \emph{what exactly does each dLLM-RL method feed the network, what quantity does its gradient actually push on, and where does the theory break?} Section~\ref{sec:template} sets up one template that every method fits into. Section~\ref{sec:prior} walks through the earlier methods (d1/diffu-GRPO, wd1, UniGRPO, Coupled-GRPO, LLaDOU) one at a time, with a picture of what each method computes. Section~\ref{sec:espo} takes ESPO apart line by line against the released code. Section~\ref{sec:theory} compares all methods on the same theoretical checklist: does the method estimate a likelihood, does it train the conditionals the sampler actually uses, is its trust region meaningful, and how noisy is it? Boxes marked \emph{My analysis} are my own reasoning, not claims from the ESPO paper.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{A map before the details}\label{sec:map}
+%======================================================================
+
+Every RL method for dLLMs makes two choices.
+\begin{enumerate}
+  \item \textbf{What counts as one action?} A single token (as in AR models), the whole answer, or each denoising step of the sampler.
+  \item \textbf{What stands in for the log-probability of that action?} The exact value is intractable, so every method uses a proxy. The three proxies in use are: \emph{mean-field} (predict a token with the whole answer masked), \emph{ELBO-based} (predict tokens from randomly masked versions of the answer), and \emph{exact per-step} (the probability of each sampling step that was actually taken).
+\end{enumerate}
+Figure~\ref{fig:map} places every method from this note on that grid. It is the picture to keep in mind for the rest of the note.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=4.1cm,y=1.55cm]
+  % grid
+  \foreach \i/\lab in {0/{Token},1/{Sequence\\(whole answer)},2/{Trajectory\\(each denoising step)}}{
+     \node[font=\small\bfseries,align=center] at (\i+0.5,3.4) {\lab};}
+  \foreach \j/\lab in {0/{Exact per-step},1/{ELBO-based},2/{Mean-field}}{
+     \node[font=\small\bfseries,align=right,anchor=east] at (-0.05,\j+0.5) {\lab};}
+  \node[font=\small,rotate=90] at (-0.72,1.5) {likelihood proxy};
+  \node[font=\small] at (1.5,4.0) {action granularity};
+  \draw[black!40] (0,0) grid (3,3);
+  % cells
+  \fill[red!10] (0,2) rectangle (1,3);
+  \fill[orange!12] (0,1) rectangle (1,2);
+  \fill[yellow!15] (1,2) rectangle (2,3);
+  \fill[green!15] (1,1) rectangle (2,2);
+  \fill[blue!8] (2,0) rectangle (3,1);
+  \fill[black!5] (0,0) rectangle (2,1);
+  \fill[black!5] (2,1) rectangle (3,3);
+  \node[align=center,font=\small] at (0.5,2.5) {\textbf{d1 / diffu-GRPO}\\[-1pt]\textbf{wd1}\\[-1pt]{\footnotesize\color{black!60}(wd1: no ratio)}};
+  \node[align=center,font=\small] at (0.5,1.5) {\textbf{UniGRPO}\\[-1pt]\textbf{Coupled-GRPO}};
+  \node[align=center,font=\small] at (1.5,2.5) {{\color{black!60}``Seq + mean-field''}\\[-1pt]{\footnotesize\color{black!60}(ESPO's ablation only)}};
+  \node[align=center,font=\small] at (1.5,1.5) {\textbf{ESPO}\\[-1pt]{\footnotesize also VRPO (DPO)}};
+  \node[align=center,font=\small] at (2.5,0.5) {\textbf{LLaDOU / DCoLT}\\[-1pt]{\footnotesize correct but $K\times$ cost}};
+  \node[align=center,font=\footnotesize,black!50] at (1,0.5) {not meaningful};
+  \node[align=center,font=\footnotesize,black!50] at (2.5,2) {not meaningful};
+\end{tikzpicture}
+\caption{Every method in this note, placed by its action granularity (columns) and likelihood proxy (rows). The paper's main ablation (its Fig.~1) tests the four cells in the top two rows and first two columns. Only the ELBO + sequence cell trains stably.}
+\label{fig:map}
+\end{figure}
+
+\begin{intuition}[: the one-sentence version]
+A dLLM's likelihood is only defined for the \emph{whole answer}. The ELBO is the cheapest honest estimate of it, and it is honest only for the whole answer. ESPO is the method that takes both facts seriously. Every earlier method either uses a cheaper, wrong likelihood (mean-field), or uses the right one but cuts it into per-token pieces that are not likelihoods of anything (token-level ELBO), or uses the exact one at a prohibitive price (trajectory-level).
+\end{intuition}
+
+%======================================================================
+\section{One template for every method}\label{sec:template}
+%======================================================================
+
+\subsection{The quantity every method is trying to estimate}
+Outcome-reward RL wants to follow the policy gradient
+\begin{equation}
+g^\star=\E_{y\sim\pi_\theta(\cdot\mid x)}\big[A(x,y)\,\nabla_\theta\log\pi_\theta(y\mid x)\big],
+\label{eq:gstar}
+\end{equation}
+where $A$ is an advantage (reward minus a baseline). To reuse each batch of samples for $\mu$ gradient steps, PPO-style methods sample from a frozen $\pi_{\pold}$, correct with an importance ratio, and clip that ratio to keep each update inside a trust region. Every method in this note has the same outer loop:
+
+\begin{recipe}{Shared outer loop (GRPO family)}
+\begin{enumerate}[leftmargin=*]
+  \item For each prompt $x$, sample $G$ answers from the current model with the diffusion sampler.
+  \item Score them, and compute group-relative advantages $\hat A^{(i)}=R^{(i)}-\mathrm{mean}_j R^{(j)}$ (optionally divided by the group's standard deviation).
+  \item Freeze a copy $\pold$. Take $\mu$ gradient steps on a surrogate $J(\theta)$ built from (a) a likelihood proxy $\widehat{\log\pi}$, (b) a ratio, (c) a clip, and (d) a KL penalty to a reference model.
+\end{enumerate}
+\end{recipe}
+
+The methods differ \emph{only} in step 3. Table~\ref{tab:template} spells out each slot. The rest of the note explains every cell.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{3.7cm}>{\raggedright\arraybackslash}p{3.0cm}LL}
+\toprule
+Method & Likelihood proxy & Ratio and clip & KL & Passes per estimate \\
+\midrule
+d1 / diffu-GRPO & $\log p_\theta(y^k\mid \tilde x,\ \M\cdots\M)$, answer fully masked, prompt randomly masked & per token & $k_3$, per token & 1 \\
+wd1 & same mean-field proxy, summed over tokens & \emph{none}: weighted log-likelihood & implicit in the derivation & 1 \\
+UniGRPO & per-token log-prob of masked tokens at a random mask ratio, no $1/t$ weight & per token & per token & 1 \\
+Coupled-GRPO & per-token log-prob from a mask and its complement & per token & per token & 2 \\
+LLaDOU & exact probability of each sampling step taken & per step & --- & $K$ (all steps) \\
+\textbf{ESPO} & sequence ELBO, $M$ samples, coupled, shared masks & \textbf{per answer}, length-normalized & $k_2$, per answer & $2M$ \\
+\bottomrule
+\end{tabularx}
+\caption{The template. ``Passes'' counts forward passes with gradients per answer per inner step.}
+\label{tab:template}
+\end{table}
+
+\subsection{Why the AR version is principled, so we know what to compare against}
+For an AR model, $\log\pi_\theta(y\mid x)=\sum_k\log\pi_\theta(y^k\mid x,y^{<k})$ exactly, and each $(x,y^{<k})$ is a \emph{state the sampler actually visited}. Three things follow.
+\begin{enumerate}
+  \item \textbf{Exact likelihood.} At $\theta=\pold$ the token-level GRPO gradient is $\frac{\hat A}{L}\sum_k\nabla\log\pi(y^k\mid x,y^{<k})=\frac{\hat A}{L}\nabla\log\pi(y\mid x)$, which is $g^\star$ up to the scale $1/L$.
+  \item \textbf{Meaningful trust region.} The per-token ratio compares the old and new policies \emph{at the state where the token was chosen}. Clipping it bounds how far the per-state policy moves. This is the textbook PPO justification.
+  \item \textbf{Product structure.} The per-token ratios multiply to the sequence ratio, so averaging clipped per-token ratios is a controlled approximation of clipping the sequence ratio.
+\end{enumerate}
+Keep these three properties in mind. We will check each dLLM method against them.
+
+%======================================================================
+\section{The earlier methods, one at a time}\label{sec:prior}
+%======================================================================
+
+Throughout, the example answer has $L=6$ slots, the prompt is shown in purple, masked slots are grey, and slots whose log-probability is \emph{scored} are drawn with an orange border.
+
+%----------------------------------------------------------------------
+\subsection{d1 / diffu-GRPO: the mean-field proxy}\label{sec:d1}
+%----------------------------------------------------------------------
+
+\paragraph{What it computes.} d1 (Zhao et al., 2025) is the first large-scale RL method for LLaDA. It is SFT followed by \emph{diffu-GRPO}, and diffu-GRPO is GRPO with this proxy for the token conditional:
+\[
+\log\pi_\theta(y^k\mid x,y^{<k})\;\approx\;\log p_\theta\big(y^k\mid \tilde x,\ \underbrace{\M\,\M\cdots\M}_{\text{whole answer masked}}\big).
+\]
+One forward pass with the entire answer masked gives a distribution for every slot at once. That is why it is called mean-field: the answer is treated as $L$ independent tokens, each predicted from the prompt alone. $\tilde x$ is the prompt with about 15\% of its tokens randomly masked. A fresh random prompt mask is drawn at each inner step. d1 presents this as a regularizer that lets the $\mu$ inner steps see slightly different inputs.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.3,0) {sampled answer};
+  \tokrow{0}{0}{tokp/Q:, tokp/2+3, tokp/=?, tokc/2, tokc/+, tokc/3, tokc/is, tokc/5, tokc/.}
+  \node[anchor=east,font=\small] at (0.3,-0.9) {d1 input};
+  \tokrow{-0.9}{0}{tokp/Q:, tokm/\M, tokp/=?, tokn/\M, tokn/\M, tokn/\M, tokn/\M, tokn/\M, tokn/\M}
+  \draw[decorate,decoration={brace,amplitude=4pt,mirror},thick] (3.25,-1.25) -- node[below=4pt,font=\footnotesize,align=center]{each slot scored as $\log p_\theta(y^k\mid\tilde x,\M\cdots\M)$, all in one pass\\ratio $\rho^k=\exp\big(\log p_\theta-\log p_{\pold}\big)$, clipped per token} (8.55,-1.25);
+  \node[font=\footnotesize,align=right,anchor=north east] (pm) at (1.5,-1.35) {prompt token\\randomly masked};
+  \draw[arr,black!50] (pm.north east) -- (1.75,-1.18);
+\end{tikzpicture}
+\caption{d1's likelihood proxy. The model is asked to predict every answer token \emph{with no answer context at all}.}
+\label{fig:d1}
+\end{figure}
+
+\paragraph{The objective.} Token-level GRPO, as in Eq.~(4) of the paper, with $\rho^k=p_\theta(y^k\mid\tilde x,\M^L)/p_{\pold}(y^k\mid\tilde x,\M^L)$ and the $k_3$ KL estimator per token.
+
+\paragraph{What it lacks, theoretically.}
+\begin{enumerate}
+  \item \textbf{It is not a likelihood of the policy.} The product $\prod_k p_\theta(y^k\mid x,\M^L)$ is the probability of $y$ \emph{if the sampler decoded every token in a single step}. The real sampler takes $K=128$ steps and decodes most tokens with plenty of context. The mean-field product is neither a lower nor an upper bound on $\log\pi_\theta(y\mid x)$; it is a different distribution.
+  \item \textbf{It trains the wrong conditionals.} This is the most important point and the easiest to see with Figure~\ref{fig:coverage}. A masked diffusion model is a family of conditionals $p_\theta(\cdot\mid y_l,x)$, one for every masking pattern. During sampling, the very first step uses the all-masked conditional, and every later step uses a conditional with more and more context. d1's gradient flows \emph{only} through the all-masked one. Improvements reach the other conditionals only through weight sharing.
+  \item \textbf{Its trust region is about the wrong thing.} The clip bounds how much the first-step marginals move. Nothing bounds how much the conditionals that actually choose most tokens move.
+\end{enumerate}
+
+\begin{mine}[: a two-cell Sudoku shows why mean-field cannot learn consistency]
+Take a two-cell puzzle whose valid answers are $(1,2)$ and $(2,1)$ (the cells must differ). The mean-field model only knows two marginals: $q_1=p(\text{cell}_1{=}1\mid\M\M)$ and $q_2=p(\text{cell}_2{=}2\mid\M\M)$. Its likelihoods are
+\[
+q(1,2)=q_1q_2,\quad q(2,1)=(1-q_1)(1-q_2),\quad q(1,1)=q_1(1-q_2),\quad q(2,2)=(1-q_1)q_2.
+\]
+At $q_1=q_2=\tfrac12$, the invalid answers get exactly as much mass as the valid ones. If RL rewards both valid answers equally, the mean-field gradients from $(1,2)$ and $(2,1)$ cancel, and the proxy never moves. Yet the \emph{real} model can easily put all its mass on valid answers: whichever cell it fills first, the second cell's conditional $p(\text{cell}_2\mid\text{cell}_1)$ just has to pick the other digit. The rule ``cells differ'' lives \emph{entirely} in the conditionals with context, and those are exactly the ones d1 does not train. This matches the paper's finding: both mean-field variants sit flat at Sudoku reward $\approx0.2$.
+\end{mine}
+
+%----------------------------------------------------------------------
+\subsection{wd1: drop the ratio, keep the mean-field}\label{sec:wd1}
+%----------------------------------------------------------------------
+
+\paragraph{The idea, in outline.} wd1 (Tang et al., 2025) starts from the observation that GRPO needs \emph{three} likelihoods ($\theta$, $\pold$, ref), each approximate, and their errors compound inside the ratios. It rewrites KL-regularized policy improvement as a \emph{weighted maximum-likelihood} problem, in the spirit of advantage-weighted regression (AWR). The KL-regularized optimum is $\pi^\star\propto\pi_{\pold}\exp(A/\beta)$. Fitting $\pi_\theta$ to $\pi^\star$ from samples of $\pi_{\pold}$ gives a loss of the form
+\[
+\mathcal{L}_{\text{wd1}}(\theta)=-\sum_i w^{+}_i\,\widehat{\log\pi_\theta}(y^{(i)}\mid x)\;+\;\sum_i w^{-}_i\,\widehat{\log\pi_\theta}(y^{(i)}\mid x),
+\]
+where the weights come from a softmax of the group's advantages: $w^+$ is large for good answers, $w^-$ is large for bad ones. There is no ratio and no clip, so only \emph{one} likelihood (the current model's) is needed. For $\widehat{\log\pi_\theta}$, wd1 uses d1's mean-field estimate summed over tokens.
+
+\paragraph{What it gets right.} Removing the ratio does remove one source of compounding error, and it is cheaper.
+
+\paragraph{What it lacks, theoretically.}
+\begin{enumerate}
+  \item \textbf{The derivation assumes the true $\log\pi_\theta$.} The ``weighted likelihood'' form is justified only if $\widehat{\log\pi_\theta}$ is the model's actual log-likelihood. With the mean-field substitute, the loss fits the \emph{first-step marginals} to $\pi^\star$, and inherits every problem of Section~\ref{sec:d1}.
+  \item \textbf{No trust region at all.} Without a ratio, nothing stops the $\mu$ inner steps from overshooting. The negative-weight term $+w^-\widehat{\log\pi_\theta}$ is unbounded below: pushing a bad answer's likelihood to $-\infty$ always reduces the loss. The ESPO paper reports exactly this failure under full fine-tuning on code: with default settings, wd1's gradient norm reached $10^3$--$10^4$ and training collapsed.
+\end{enumerate}
+
+%----------------------------------------------------------------------
+\subsection{UniGRPO: random-ratio masking, scored per token}\label{sec:unigrpo}
+%----------------------------------------------------------------------
+
+\paragraph{What it computes.} UniGRPO (from MMaDA, Yang et al., 2025) fixes d1's most obvious flaw: it gives the model answer context. At each inner step it draws a mask ratio $t\sim\mathcal{U}[0,1]$, masks that fraction of the answer (the prompt stays clean), and scores only the masked slots:
+\[
+\log\pi_\theta(y^k\mid x,y^{<k})\;\approx\;\log p_\theta(y^k\mid y_t,x)\quad\text{for masked }k,
+\]
+averaged over masked tokens. Compared with the ELBO term $\elbo^k_\theta$ of Eq.~(5) in the paper, UniGRPO drops the $1/t$ weight (the paper's footnote~1). This is analogous to DDPM's ``simple'' loss.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.3,0) {inner step 1, $t=0.5$};
+  \tokrow{0}{0}{tokp/Q:, tokp/2+3, tokp/=?, tokc/2, tokn/\M, tokc/3, tokn/\M, tokc/5, tokn/\M}
+  \node[anchor=east,font=\small] at (0.3,-0.8) {inner step 2, $t=0.17$};
+  \tokrow{-0.8}{0}{tokp/Q:, tokp/2+3, tokp/=?, tokc/2, tokc/+, tokn/\M, tokc/is, tokc/5, tokc/.}
+  \node[anchor=east,font=\small] at (0.3,-1.6) {inner step 3, $t=0.83$};
+  \tokrow{-1.6}{0}{tokp/Q:, tokp/2+3, tokp/=?, tokn/\M, tokn/\M, tokn/\M, tokn/\M, tokc/5, tokn/\M}
+  \node[font=\footnotesize,align=left,anchor=west] at (8.8,-0.8) {each orange slot gets its own\\ratio $\exp(\log p_\theta-\log p_{\pold})$\\and its own clip};
+\end{tikzpicture}
+\caption{UniGRPO scores masked slots at a random mask ratio. Unmasked slots get no signal at that step.}
+\label{fig:unigrpo}
+\end{figure}
+
+\paragraph{What it lacks, theoretically.}
+\begin{enumerate}
+  \item \textbf{A masked token's log-prob is not $\log\pi(y^k\mid x,y^{<k})$.} It conditions on a random \emph{bidirectional} context: some tokens to the right are visible, some to the left are hidden. The AR conditional conditions on exactly the left context. The two are different quantities, and no identity connects them.
+  \item \textbf{The per-token ratio's ``state'' was never visited.} In PPO, the per-token ratio is evaluated at the state where the sampler made the choice. Here it is evaluated at a random mask pattern that the sampler never produced, because the sampler unmasks by confidence, block by block. So the clip constrains conditionals at made-up states (property 2 of the AR checklist fails).
+  \item \textbf{No product structure.} The per-token pieces do not multiply into a sequence ratio (property 3 fails).
+  \item \textbf{Dropping $1/t$ changes the weighting.} Without the $1/t$ weight, the sum over masked tokens is no longer an estimate of the ELBO, even at the sequence level. Low-noise conditionals (few masks, lots of context) are down-weighted compared with the bound.
+\end{enumerate}
+
+%----------------------------------------------------------------------
+\subsection{Coupled-GRPO: complementary masks, still per token}\label{sec:coupled}
+%----------------------------------------------------------------------
+
+\paragraph{What it computes.} Coupled-GRPO (from DiffuCoder, Gong et al., 2025) notices that, with one random mask, a token is scored only if it happens to be masked, so many tokens get no signal at each step. It pairs each mask with its \emph{complement}. Every token is masked in exactly one of the two passes, so every token gets exactly one log-probability estimate per inner step. In effect it computes the per-token ELBO contribution $\elbo^k_\theta$ with a coupled estimator, and plugs it into token-level GRPO.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.3,0) {mask $y_t$};
+  \tokrow{0}{0}{tokp/Q:, tokp/2+3, tokp/=?, tokc/2, tokn/\M, tokc/3, tokn/\M, tokc/5, tokn/\M}
+  \node[anchor=east,font=\small] at (0.3,-0.8) {complement};
+  \tokrow{-0.8}{0}{tokp/Q:, tokp/2+3, tokp/=?, tokn/\M, tokc/+, tokn/\M, tokc/is, tokn/\M, tokc/.}
+  \draw[decorate,decoration={brace,amplitude=4pt,mirror},thick] (3.25,-1.15) -- node[below=4pt,font=\footnotesize]{every answer slot scored exactly once $\Rightarrow$ one estimate $\hat\elbo^k$ per token, then one ratio per token} (8.55,-1.15);
+\end{tikzpicture}
+\caption{Coupled-GRPO's complementary masks. ESPO borrows this trick, but sums the scores into one number before forming a ratio.}
+\label{fig:coupled}
+\end{figure}
+
+\paragraph{What it lacks, theoretically.} Coupling fixes \emph{coverage}, but not \emph{meaning}. Every point about UniGRPO still applies: $\elbo^k_\theta$ is a piece of a sequence-level bound and has no interpretation as a conditional likelihood. The paper's ablation (its Fig.~1, red curve) uses this token-level-ELBO design. It learns for a while and then collapses to zero reward.
+
+\begin{mine}[: why the token-level ELBO is so noisy off-policy]
+Consider one Monte Carlo sample of the ELBO with $l$ masked slots out of $L$. Token $k$'s contribution is
+\[
+\hat\elbo^k_\theta=\begin{cases}\dfrac{L}{l}\log p_\theta(y^k\mid y_l,x) & \text{if }k\text{ is masked},\\[4pt] 0 & \text{otherwise.}\end{cases}
+\]
+The per-token log-ratio is then $\frac{L}{l}\big(\log p_\theta-\log p_{\pold}\big)$. The factor $L/l$ is \emph{huge} when few tokens are masked: with $L=256$ and $l=8$ it is $32$. A per-token log-prob change of only $0.05$ becomes $1.6$ in the exponent, a ratio of $e^{1.6}\approx5$, far outside a clip band of $[0.8,1.2]$. The size of the ratio is set by \emph{which $l$ was drawn}, not by how much the policy changed. Clipping per token therefore switches individual tokens' gradients on and off at random. Summing first (ESPO) averages this noise over all $L$ tokens before exponentiating, and the $1/L$ normalization brings it back to a per-token scale (Section~\ref{sec:espo-ratio}).
+
+At $\theta=\pold$ (the first inner step, nothing clipped) the token-level and sequence-level gradients are \emph{identical}: $\frac{\hat A}{L}\sum_k\nabla\elbo^k=\frac{\hat A}{L}\nabla\elbo$. The difference appears only when $\mu>1$ and the ratios move away from 1. That explains the shape of the red curve: it learns at first, and then becomes unstable once off-policy steps accumulate.
+\end{mine}
+
+%----------------------------------------------------------------------
+\subsection{LLaDOU / DCoLT: the exact but expensive trajectory view}\label{sec:llado}
+%----------------------------------------------------------------------
+
+\paragraph{What it computes.} LLaDOU (Huang et al., 2025, ``Diffusion Chain of Lateral Thought'') treats sampling as a multi-step MDP. The state is the partially unmasked canvas $y_t$, and the action is the next canvas $y_{t-1}$: which slots to reveal, and with which tokens. It also adds a small module that learns \emph{which} positions to unmask. The policy gradient is exact for the sampler it uses:
+\[
+\nabla J_{\text{traj}}=\E\Big[\sum_{t=1}^{K}\nabla_\theta\log\pi_\theta(y_{t-1}\mid y_t,x)\;R(x,y_0)\Big].
+\]
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=1cm,scale=0.93,transform shape]
+  \foreach \i/\lab/\row in {0/{$y_K$}/{tokm/\M,tokm/\M,tokm/\M}, 1/{$y_{K-1}$}/{tokm/\M,tokn/3,tokm/\M}, 2/{$y_{K-2}$}/{tokn/2,tokc/3,tokm/\M}, 3/{$y_0$}/{tokc/2,tokc/3,tokn/5}}{
+    \begin{scope}[xshift=\i*4.4cm]
+      \foreach \s/\w [count=\j] in \row {\node[\s] at (\j*0.9,0) {\w};}
+      \node[font=\small] at (1.8,-0.6) {\lab};
+    \end{scope}}
+  \foreach \i in {0,1,2}{
+    \draw[arr] ({\i*4.4+3.2},0) -- node[above=3pt,font=\scriptsize]{$\pi_\theta(y_{t-1}\!\mid\!y_t)$} ({\i*4.4+4.8},0);}
+  \draw[decorate,decoration={brace,amplitude=5pt,mirror},thick] (0.4,-0.95) -- node[below=5pt,font=\small]{backpropagate through \emph{every} step: $K$ forward\,+\,backward passes per answer ($K\in[50,1000]$)} (16.4,-0.95);
+\end{tikzpicture}
+\caption{The trajectory view. Each arrow is one action with an exact, tractable probability, but there are $K$ of them.}
+\label{fig:traj}
+\end{figure}
+
+\paragraph{What it gets right.} This is the only family in this note whose gradient is unbiased \emph{for the sampler actually used}, including its unmasking order. Every likelihood in it is exact.
+
+\paragraph{What it lacks.} Nothing in the theory; the problem is cost. An AR model gets all its per-token conditionals from one causal forward pass. A dLLM needs one full pass per denoising step, and every one of them must keep its activations for the backward pass. With $K=128$, that is two orders of magnitude more training compute than one ELBO estimate. Storing whole trajectories also makes off-policy reuse awkward.
+
+%======================================================================
+\section{ESPO, line by line}\label{sec:espo}
+%======================================================================
+
+\subsection{The pipeline}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=0.55cm and 0.7cm]
+  \node[box,fill=promptc!50] (gen) {\textbf{Generate}\\$G{=}6$ answers / prompt\\128 denoising steps};
+  \node[box,right=of gen] (rew) {\textbf{Reward}\\$R^{(i)}$, advantages\\$\hat A^{(i)}$};
+  \node[box,right=of rew] (seed) {\textbf{Draw mask seeds}\\$\mu\times M$ patterns\\(shared below)};
+  \node[box,right=of seed,fill=maskc!60] (old) {\textbf{No-grad ELBOs}\\$\elbo_{\pold}$, $\elbo_{\pref}$\\for every seed};
+  \node[box,below=1.2cm of seed,fill=good!60,minimum width=7.6cm] (inner) {\textbf{Inner step} $j=1..\mu$ (with gradients)\\[2pt]
+     $\elbo_\theta\leftarrow$ ELBO with seed $j$ \quad $\rho=\exp\big((\elbo_\theta-\elbo_{\pold})/L\big)$\\[1pt]
+     loss $=-\min(\rho\hat A,\ \clip(\rho)\hat A)+\beta\,\tfrac1L\cdot\tfrac12(\elbo_\theta-\elbo_\pref)^2$};
+  \draw[arr] (gen) -- (rew);
+  \draw[arr] (rew) -- (seed);
+  \draw[arr] (seed) -- (old);
+  \draw[arr] (old.south) -- (old.south |- inner.north);
+  \draw[arr] (inner.west) -| node[pos=0.25,above,font=\footnotesize]{after $\mu$ steps: $\pold\leftarrow\theta$} (gen.south);
+\end{tikzpicture}
+\caption{One generation round of ESPO. Generation dominates the cost; the ELBO passes are the extra price of a principled likelihood.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Step 1: one ELBO estimate, exactly as the code computes it}\label{sec:espo-elbo}
+
+The code (\code{forward\_process} and \code{\_get\_elbo} in \code{espo/espo\_trainer.py}) implements the coupled form of the discrete ELBO, Eq.~(33)--(34) of the paper:
+\begin{enumerate}
+  \item \textbf{Draw the number of masks $l\in\{0,\dots,L\}$.} Across the batch, the values of $l$ are \emph{stratified}: a random offset, then evenly spaced values, so one micro-batch covers the whole range of noise levels instead of clustering. The seed fixes everything.
+  \item \textbf{Mask $l$ random answer slots}, never the prompt. One forward pass. For every masked slot, add $-\mathrm{CE}=\log p_\theta(y^i\mid y_l,x)$ with weight $\frac{1}{p}$, where $p=\frac{l}{L+1}$.
+  \item \textbf{Coupled pass.} Mask exactly the complement ($L-l$ slots). One more forward pass. Score those slots with weight $\frac{1}{(L-l)/(L+1)}$.
+  \item \textbf{Average the two} and sum over all $L$ slots. The result is \emph{one scalar per answer}.
+  \item Repeat for $M=2$ seeds and average. That is $2M=4$ forward passes per ELBO estimate.
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+  \node[anchor=east,font=\small] at (0.3,0) {seed $s$: $l=2$};
+  \tokrow{0}{0}{tokp/x, tokc/the, tokn/\M, tokc/sat, tokc/on, tokn/\M, tokc/mat}
+  \node[anchor=east,font=\small] at (0.3,-0.8) {complement};
+  \tokrow{-0.8}{0}{tokp/x, tokn/\M, tokc/cat, tokn/\M, tokn/\M, tokc/the, tokn/\M}
+  \node[font=\footnotesize,anchor=west] at (6.9,0) {weight $\frac{L+1}{l}=\frac{7}{2}$ on slots 2, 5};
+  \node[font=\footnotesize,anchor=west] at (6.9,-0.8) {weight $\frac{L+1}{L-l}=\frac{7}{4}$ on slots 1, 3, 4, 6};
+  \draw[arr] (4.0,-1.25) -- (4.0,-1.85);
+  \node[box,fill=good!50] at (4.0,-2.3) {$\hat\elbo_\theta(y\mid x)=\tfrac12\big[\tfrac72(\log p_2+\log p_5)+\tfrac74(\log p_1+\log p_3+\log p_4+\log p_6)\big]$ \quad (one number)};
+\end{tikzpicture}
+\caption{One Monte Carlo ELBO sample in ESPO, with $L=6$. The same seed $s$ is used for $\theta$, $\pold$ and the reference model.}
+\label{fig:espo-elbo}
+\end{figure}
+
+\begin{intuition}[: what the ELBO is measuring]
+Notes~02 show that the ELBO equals the average, over random generation orders, of the log-likelihood of writing $y$ in that order. One Monte Carlo sample looks at one random moment of one random order: ``with these $l$ tokens still hidden, how well does the model predict them?'' Summing over the masked slots with weight $\frac{L}{l}$ makes every noise level count as it does along a full generation path. So the ELBO trains the \emph{whole family} of conditionals the sampler will use, from the all-masked first step to the nearly finished canvas (Figure~\ref{fig:coverage}).
+\end{intuition}
+
+\subsection{Step 2: the length-normalized sequence ratio}\label{sec:espo-ratio}
+
+In code: \code{coef\_1 = exp((per\_token\_logps - old\_per\_token\_logps) / logits\_to\_keep)}. Despite the TRL-inherited name, \code{per\_token\_logps} is the \emph{sequence} ELBO, one scalar per answer, and \code{logits\_to\_keep} $=L=256$. So
+\[
+\rho^{(i)}=\exp\Big(\tfrac{1}{L}\big[\hat\elbo_\theta(y^{(i)})-\hat\elbo_{\pold}(y^{(i)})\big]\Big)
+=\Big(\tfrac{\exp\hat\elbo_\theta}{\exp\hat\elbo_{\pold}}\Big)^{1/L}.
+\]
+Three things make this ratio well behaved.
+\begin{enumerate}
+  \item \textbf{One ratio per answer.} The ELBO is valid only as a whole, so the ratio is formed only from the whole.
+  \item \textbf{The $1/L$ power.} The ratio becomes the geometric mean of a per-token change, so a typical value is $e^{\delta}\approx1+\delta$ and the clip $\epsilon\approx0.2$ is on the right scale. Without it, $e^{L\delta}$ leaves the clip band at $|\delta|\approx 0.0007$.
+  \item \textbf{Shared masks.} $\hat\elbo_\theta$ and $\hat\elbo_{\pold}$ are computed with the \emph{same} $l$ and the \emph{same} masked slots (the seeds drawn once per round). Most of the Monte Carlo noise is ``which tokens happened to be hidden'', and that noise cancels in the difference. At $\theta=\pold$ the estimated log-ratio is exactly $0$, with no noise at all.
+\end{enumerate}
+
+\subsection{Step 3: the clipped surrogate and what its gradient does}
+
+The loss in code is \code{-min(coef\_1*A, clamp(coef\_1,1-eps,1+eps)*A).sum()/batch\_size}. Figure~\ref{fig:clip} shows the familiar PPO shape, now applied to a whole answer.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.47\linewidth,height=4.6cm,xmin=0.5,xmax=1.5,ymin=0.4,ymax=1.5,
+  xlabel={$\rho$ (per-answer)},ylabel={surrogate},title={\small $\hat A>0$ (good answer)},
+  grid=major,grid style={black!10},xtick={0.8,1,1.2},ytick={0.8,1,1.2}]
+  \fill[green!12] (axis cs:0.8,0.4) rectangle (axis cs:1.2,1.5);
+  \addplot[very thick,blue!70!black,domain=0.5:1.2]{x};
+  \addplot[very thick,blue!70!black,domain=1.2:1.5]{1.2};
+  \node[font=\footnotesize,align=center] at (axis cs:1.35,1.32) {flat: no more\\push};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[width=0.47\linewidth,height=4.6cm,xmin=0.5,xmax=1.5,ymin=-1.5,ymax=-0.4,
+  xlabel={$\rho$ (per-answer)},title={\small $\hat A<0$ (bad answer)},
+  grid=major,grid style={black!10},xtick={0.8,1,1.2},ytick={-1.2,-1,-0.8}]
+  \fill[green!12] (axis cs:0.8,-1.5) rectangle (axis cs:1.2,-0.4);
+  \addplot[very thick,red!70!black,domain=0.5:0.8]{-0.8};
+  \addplot[very thick,red!70!black,domain=0.8:1.5]{-x};
+  \node[font=\footnotesize,align=center] at (axis cs:0.63,-0.6) {flat: no more\\push};
+\end{axis}
+\end{tikzpicture}
+\caption{The clipped surrogate for one answer with $|\hat A|=1$, $\epsilon=0.2$. Once a good answer's geometric-mean per-token likelihood has risen by 20\% (or a bad answer's has fallen by 20\%), its gradient switches off. The trust region is on the \emph{answer}, not on individual tokens.}
+\label{fig:clip}
+\end{figure}
+
+Inside the unclipped region the gradient for answer $i$ is
+\[
+\nabla_\theta\big(\rho^{(i)}\hat A^{(i)}\big)=\hat A^{(i)}\,\rho^{(i)}\,\frac{1}{L}\,\nabla_\theta\hat\elbo_\theta(y^{(i)}\mid x).
+\]
+$-\hat\elbo_\theta$ is exactly the dLLM's \emph{pre-training loss} evaluated on $y^{(i)}$. So each inner step of ESPO is:
+\begin{intuition}[: ESPO is advantage-weighted diffusion fine-tuning on the model's own samples]
+For each answer, take one ordinary masked-diffusion training step on it, scaled by $\hat A\,\rho/L$. Good answers are learned (made more likely); bad answers are unlearned. The ratio corrects for the policy having moved during the $\mu$ inner steps, and the clip stops pushing any single answer once it has moved far enough. The model is changed only through the same objective it was pre-trained with.
+\end{intuition}
+
+\subsection{Step 4: the $k_2$ KL term, as coded}
+In code: \code{kl = (logps - ref\_logps)**2 / 2}, then \code{mean\_kl = kl.sum()/(batch\_size * L)} and \code{loss += beta * mean\_kl}, with $\beta=10^{-2}$ for Sudoku. So the penalty per answer is $\frac{\beta}{L}\cdot\frac12\Delta^2$ with $\Delta=\hat\elbo_\theta-\hat\elbo_\pref$. Its gradient is
+\[
+\nabla\Big(\tfrac{\beta}{2L}\Delta^2\Big)=\beta\cdot\underbrace{\tfrac{\Delta}{L}}_{\text{avg.\ per-token gap}}\cdot\nabla\hat\elbo_\theta .
+\]
+\begin{intuition}[: the KL term is a ``spring'' back to the reference]
+If the current model already likes this answer more than the reference does ($\Delta>0$), the term \emph{unlearns} the answer a little. If it likes it less, the term learns it a little. The force is proportional to the per-token gap. It grows linearly, never exponentially, so a noisy ELBO estimate can only produce a proportionally noisy force, never a spike. Compare $k_3=e^{-\Delta}-1+\Delta$: its gradient contains $e^{-\Delta}$, and a sequence-level $\Delta$ of $-5$ already gives a factor of about $150$.
+\end{intuition}
+
+The reference model is the base model, which the code gets by switching the LoRA adapter off. Its ELBO uses the same mask seeds, so the antithetic cancellation also applies to $\Delta$.
+
+\subsection{What ESPO costs}
+Per answer and per round: $K$ generation passes, plus $\mu\times 2M$ passes with gradients, plus $2\times$ that many no-gradient passes for $\pold$ and the reference. Because $K$ dominates, raising $M$ from 1 to 4 raised wall-clock time by only 61\% in the paper's coding run. A trajectory-level method would instead multiply the backward-pass cost by $K$.
+
+%======================================================================
+\section{Theory, side by side}\label{sec:theory}
+%======================================================================
+
+\subsection{Which conditionals does each method train?}
+
+A masked diffusion model is a family of conditionals $p_\theta(\cdot\mid y_l,x)$, indexed by how many slots are still masked ($l$ from $L$ down to $1$). The sampler uses \emph{all} of them: the first step at $l=L$, the last at $l\approx1$. Figure~\ref{fig:coverage} shows which of them each method's gradient touches directly.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=1cm,y=0.75cm]
+  \def\W{10}
+  \node[font=\small,anchor=east] at (-0.2,4) {sampler uses};
+  \node[font=\small,anchor=east] at (-0.2,3) {d1 / wd1};
+  \node[font=\small,anchor=east] at (-0.2,2) {UniGRPO};
+  \node[font=\small,anchor=east] at (-0.2,1) {Coupled-GRPO, ESPO};
+  \node[font=\small,anchor=east] at (-0.2,0) {LLaDOU};
+  % sampler
+  \shade[left color=blue!25,right color=blue!25] (0,3.7) rectangle (\W,4.3);
+  % d1: only the all-masked end
+  \draw[black!30] (0,2.7) rectangle (\W,3.3);
+  \fill[red!55] (0,2.7) rectangle (0.25,3.3);
+  % unigrpo: uniform t, no 1/t
+  \shade[left color=orange!45,right color=orange!12] (0,1.7) rectangle (\W,2.3);
+  % elbo: all levels weighted L/l
+  \shade[left color=green!30,right color=green!55] (0,0.7) rectangle (\W,1.3);
+  % llado: exact path
+  \fill[blue!25] (0,-0.3) rectangle (\W,0.3);
+  \foreach \x in {0.6,1.4,2.1,3.0,3.7,4.6,5.5,6.3,7.2,8.0,8.9,9.6}{\draw[blue!60!black,thick] (\x,-0.3)--(\x,0.3);}
+  % axis
+  \draw[arr] (0,-0.9) -- (\W,-0.9);
+  \node[font=\footnotesize,anchor=north west] at (0,-0.95) {$l=L$: all masked (first step)};
+  \node[font=\footnotesize,anchor=north east] at (\W,-0.95) {$l\approx1$: almost done (last step)};
+  \node[font=\footnotesize,anchor=west] at (\W+0.15,3) {only here};
+  \node[font=\footnotesize,anchor=west,align=left] at (\W+0.15,2) {all, but no\\$\tfrac{1}{t}$ weight};
+  \node[font=\footnotesize,anchor=west,align=left] at (\W+0.15,1) {all, ELBO\\weights $\tfrac{L}{l}$};
+  \node[font=\footnotesize,anchor=west,align=left] at (\W+0.15,0) {exactly the\\states visited};
+\end{tikzpicture}
+\caption{Which conditionals receive gradient. d1 and wd1 train only the all-masked conditional used at the first step, which barely decides anything in a 128-step sampler. The ELBO-based methods cover every noise level. Only the trajectory method trains precisely the masking patterns the sampler visits (vertical ticks), at $K\times$ the cost.}
+\label{fig:coverage}
+\end{figure}
+
+\subsection{The checklist}
+
+The rows below are the three AR properties of Section~\ref{sec:template}, plus noise and cost.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.1cm}LLLLL}
+\toprule
+ & d1 & wd1 & UniGRPO & Coupled-GRPO & \textbf{ESPO} \\
+\midrule
+Proxy is (a bound on) a real log-likelihood & no & no & no (not even at seq.\ level: no $1/t$) & only after summing & \textbf{yes} (ELBO $\le\log\pi$) \\[2pt]
+Gradient reaches the conditionals the sampler uses & first step only & first step only & yes & yes & \textbf{yes} \\[2pt]
+Ratio/clip is a meaningful trust region & no (wrong conditional) & no ratio at all & no (unvisited states) & no (unvisited states) & \textbf{yes}, on the answer as a whole \\[2pt]
+Product/sum structure respected & no & --- & no & no & \textbf{yes} \\[2pt]
+Ratio noise & low & --- & medium & high ($L/l$ factor per token) & \textbf{low} (sum, then $/L$, shared masks) \\[2pt]
+Grad.\ passes per inner step & 1 & 1 & 1 & 2 & $2M=4$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+LLaDOU would get ``yes'' on every theory row, with $K$ passes in the last row.
+
+\subsection{What ESPO still does not do}
+ESPO is principled \emph{relative to the ELBO}, and the ELBO is still a proxy. Two gaps remain. Both are worth knowing because they are natural places to improve on ESPO.
+
+\begin{caveat}[ 1: the gradient is of the ELBO, not of $\log\pi$]
+On-policy and unclipped, ESPO follows $\frac{1}{L}\E[\hat A\,\nabla\elbo_\theta(y)]$, not $\frac1L\E[\hat A\,\nabla\log\pi_\theta(y)]$. The difference is $\frac1L\E\big[\hat A\,\nabla(\log\pi_\theta-\elbo_\theta)\big]$, the advantage-weighted gradient of the ELBO gap. It vanishes if the gap is the same for every answer, and the paper relies on the empirical tightness of the bound. Notes~02 work through a two-token example in which the gap comes from different generation orders disagreeing. RL could in principle exploit that gap, for example by making orders agree on good answers instead of making good answers more likely.
+\end{caveat}
+
+\begin{caveat}[ 2: the policy is the sampler, not the order-average]
+The ELBO describes the ``average over random orders'' distribution. The rollouts come from a confidence-ordered, block-wise, two-tokens-per-step sampler. ESPO, like every method in this note except LLaDOU, scores the sampler's outputs as if the order-average model had produced them. The importance ratio is therefore a ratio of proxies for a slightly different policy than the one that generated the data. In practice it works, but it is the reason the trust region is only approximate.
+\end{caveat}
+
+\begin{mine}[: why the sequence view matters most on puzzles]
+Put the pieces together for Sudoku. The reward is all-or-nothing on global consistency. The consistency rules live in conditionals with context (the two-cell example). d1 and wd1 cannot reach those conditionals directly. Token-level ELBO methods reach them, but their per-token clips switch gradients on and off according to mask noise, so a whole-grid signal gets scattered across tokens at random. ESPO reaches them and keeps the signal whole. This is consistent with the paper's numbers: ESPO's largest gains are on Sudoku and Countdown (60--70 points), where consistency is everything, and smaller ones on GSM8K and MATH (2--6 points), where the base model's knowledge is the bottleneck. The sharp jump in the Sudoku reward curve around step 2.3k, together with a gradient-norm and KL spike, looks like the moment the context-conditioned conditionals ``discover the rule''.
+\end{mine}
+
+%======================================================================
+\section{Summary}\label{sec:summary}
+%======================================================================
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.6cm}LL}
+\toprule
+Method & One-line idea & What it lacks \\
+\midrule
+d1 / diffu-GRPO & GRPO with $\log p(y^k\mid x,\text{all masked})$ per token & Not a likelihood; trains only the first-step conditional; cannot express ``tokens must agree'' \\[2pt]
+wd1 & No ratio: advantage-weighted log-likelihood, mean-field & Same proxy problem; derivation needs the true $\log\pi$; no trust region, unbounded negative term \\[2pt]
+UniGRPO & Random-ratio mask, per-token log-prob of masked slots & Bidirectional conditional $\neq$ causal one; ratio at unvisited states; drops the $1/t$ weight \\[2pt]
+Coupled-GRPO & Complementary masks, per-token ELBO piece & Coverage fixed, meaning not: $\elbo^k$ is not a likelihood; per-token ratios very noisy \\[2pt]
+LLaDOU & Each denoising step is an action, exact & Correct, but $K$ backward passes per answer \\[2pt]
+\textbf{ESPO} & Whole answer = one action; ELBO ratio $\exp(\Delta\elbo/L)$; $k_2$ KL; shared, coupled masks & Still optimizes the ELBO, not $\log\pi$; still treats the sampler's outputs as if from the order-average model \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{takeaway}
+\begin{itemize}[leftmargin=*]
+  \item Choose the \emph{action} to match where the likelihood is defined: for a dLLM, the whole answer.
+  \item Choose the \emph{proxy} to be an honest estimate of that likelihood: the ELBO, with variance reduction (coupled masks, shared seeds).
+  \item Then make every number that gets exponentiated small: divide the log-ratio by $L$, and use the quadratic $k_2$ KL instead of the exponential $k_3$.
+\end{itemize}
+Each earlier method breaks at least one of these three rules. ESPO is what you get when you keep all three.
+\end{takeaway}
+
+\paragraph{References.} ESPO: Ou et al., arXiv:2512.03759. d1: Zhao et al., arXiv:2504.12216. wd1: Tang et al., 2025. UniGRPO: MMaDA, Yang et al., arXiv:2505.15809. Coupled-GRPO: DiffuCoder, Gong et al., 2025. LLaDOU/DCoLT: Huang et al., arXiv:2505.10446. GSPO: Zheng et al., 2025. VRPO: LLaDA~1.5, Zhu et al., arXiv:2505.19223. KL estimators: Schulman (2017); Tang \& Munos, arXiv:2506.09477. My descriptions of d1, wd1, UniGRPO and Coupled-GRPO follow how the ESPO paper characterizes them, plus my reading of the original papers. Check the originals before quoting implementation details such as d1's 15\% prompt-masking rate.
+
+\end{document}
