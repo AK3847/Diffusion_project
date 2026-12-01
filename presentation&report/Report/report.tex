@@ -1,7 +1,15 @@
 \documentclass[12pt,a4paper]{article}
 
 \usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
 \usepackage{newtxtext,newtxmath}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\elbo}{\mathcal{L}}
+\newcommand{\M}{\textsc{m}}
+\newcommand{\pold}{\theta_{\mathrm{old}}}
+\newcommand{\pref}{\mathrm{ref}}
 \usepackage{booktabs}
 \usepackage{multirow}
 \usepackage{graphicx}
@@ -32,6 +40,131 @@
 \end{center}
 
 \section{Paper Summary}
+
+\subsection{Problem and motivation}
+
+Reinforcement learning with verifiable rewards (RLVR), most commonly through GRPO, has become the standard way to improve the reasoning of autoregressive (AR) language models. 
+Diffusion large language models (dLLMs) such as LLaDA-8B and Dream-7B are a competitive alternative to AR models. 
+A masked diffusion model starts from an answer made entirely of mask tokens \M{} and fills the blanks over several denoising steps,
+ in any order, using a bidirectional Transformer. The paper asks how RL should be carried over to such models.
+
+The obstacle is the likelihood. GRPO is built on the AR factorisation $\pi_\theta(y\mid x)=\prod_{k=1}^{L}\pi_\theta(y^k\mid x,y^{<k})$ and on the token-level importance ratio:
+\begin{equation}
+J_{\mathrm{GRPO}}=\E\!\left[\frac1G\sum_{i=1}^{G}\frac{1}{|y^{(i)}|}\sum_{k=1}^{|y^{(i)}|}\min\!\Big(\rho^{k,(i)}\hat A^{(i)},\ \mathrm{clip}(\rho^{k,(i)},1-\epsilon,1+\epsilon)\hat A^{(i)}\Big)\right]-\beta\,D_{\mathrm{KL}}(\pi_\theta\,\|\,\pi_{\pref}),
+\label{eq:grpo}
+\end{equation}
+where $\rho^{k,(i)}=\pi_\theta(y^{k,(i)}\mid x,y^{<k,(i)})/\pi_{\pold}(y^{k,(i)}\mid x,y^{<k,(i)})$ is the token-level importance ratio and $\hat A^{(i)}=R(x,y^{(i)})-\frac1G\sum_j R(x,y^{(j)})$ is the group-relative advantage. A dLLM never produces ``token $k$ given the tokens to its left'', so the conditional $\pi_\theta(y^k\mid x,y^{<k})$ is either undefined or very expensive to compute. The exact sequence likelihood is also intractable: it is a sum over every order and schedule in which the answer could have been unmasked. What a dLLM does offer is the evidence lower bound (ELBO), which is also its training objective:
+\begin{equation}
+\elbo_\theta(y\mid x)=\E_{t\sim\mathcal U[0,1]}\,\E_{y_t\sim q_t(\cdot\mid y,x)}\!\left[\frac1t\sum_{i=1}^{L}\mathbf 1[y_t^i=\M]\log p_\theta(y^i\mid y_t,x)\right]\le\log\pi_\theta(y\mid x),
+\label{eq:elbo}
+\end{equation}
+where the forward process $q_t$ masks each answer token independently with probability $t$. In practice a lower-variance version is used, which samples the number of masked tokens $l\sim\mathcal U\{1,\dots,L\}$ and uses the weight $L/l$. Equivalently, the ELBO is the average, over random generation orders, of an AR-style log-likelihood taken in that order.
+
+\subsection{Gaps in prior work}
+
+Earlier dLLM-RL methods keep GRPO's token-level structure and substitute a proxy for the missing per-token conditional:
+\begin{itemize}
+  \item \textbf{Mean-field} (d1/diffu-GRPO, wd1) uses $\log p_\theta(y^k\mid x)$ with the whole answer masked. It needs one forward pass, but it predicts every token with no answer context, which is not how the model generates.
+  \item \textbf{Token-level ELBO} (UniGRPO, Coupled-GRPO) uses token $k$'s share of Eq.~\eqref{eq:elbo}, $\elbo^k_\theta(y\mid x)$. The sum $\sum_k\elbo^k_\theta=\elbo_\theta$ bounds the \emph{sequence} log-likelihood, but a single term $\elbo^k_\theta$ is not a conditional likelihood of anything. Plugging it into Eq.~\eqref{eq:grpo} therefore introduces an inconsistency of unknown size.
+  \item \textbf{Trajectory-level} methods (LLaDOU) treat every denoising step as an action and score the exact sampling path. This is correct, but it needs back-propagation through all $K$ denoising steps for each sample, making it $K$ times more expensive.
+\end{itemize}
+The paper argues that the problem is the token-level decomposition itself, not the choice of proxy: the algorithm should be adapted to the sequence-level nature of dLLMs, rather than forcing a dLLM into an AR action space.
+
+\subsection{Method: ELBO-based Sequence-level Policy Optimization (ESPO)}
+
+ESPO combines three design choices.
+
+\paragraph{1. The whole answer is one action.} ESPO removes the sum over tokens in Eq.~\eqref{eq:grpo} and replaces the intractable $\log\pi_\theta(y\mid x)$ with the ELBO. This gives the sequence-level ratio
+\begin{gather}
+\rho^{(i)}_{\mathrm{seq}}=\exp\!\Big(\elbo_\theta(y^{(i)}\mid x)-\elbo_{\pold}(y^{(i)}\mid x)\Big), \label{eq:rawratio}\\
+J_{\mathrm{seq}}=\E\!\left[\frac1G\sum_{i=1}^{G}\min\!\Big(\rho^{(i)}_{\mathrm{seq}}\hat A^{(i)},\ \mathrm{clip}(\rho^{(i)}_{\mathrm{seq}},1-\epsilon,1+\epsilon)\hat A^{(i)}\Big)\right].
+\label{eq:seq}
+\end{gather}
+The ELBO is a valid lower bound at the sequence level, so this substitution keeps the objective consistent.
+
+\paragraph{2. Per-token normalisation of the ratio.} The ELBO is a sum over $L$ tokens, so the raw log-ratio grows linearly with $L$. A per-token shift of only $0.02$ nats with $L=256$ already gives a ratio of $e^{5.1}\approx167$, far outside any clip range, and the vanilla objective of Eq.~\eqref{eq:seq} is unusable in practice. Following GSPO, ESPO divides the log-ratio by $L$:
+\begin{equation}
+\rho^{(i)}_{\mathrm{seq}}=\exp\!\Big(\tfrac{1}{L}\big[\elbo_\theta(y^{(i)}\mid x)-\elbo_{\pold}(y^{(i)}\mid x)\big]\Big).
+\label{eq:normratio}
+\end{equation}
+This is the geometric-mean per-token ratio, which stays near $1$ on the scale where $\epsilon=0.2$ is meaningful. Without clipping, the gradient of $\rho\hat A$ is $\hat A\,\rho\,\tfrac1L\nabla_\theta\elbo_\theta(y\mid x)$. ESPO is therefore a reward-weighted masked-diffusion training step on the model's own samples: good answers are reinforced through the same objective the model was pre-trained with, and bad answers are pushed down.
+
+\paragraph{3. A stable KL estimator.} The KL penalty is estimated from the ELBO gap $\Delta=\elbo_\theta(y)-\elbo_{\pref}(y)$. The $k_3$ estimator $e^{-\Delta}-1+\Delta$, which is GRPO's default for AR models, contains an exponential and reintroduces the instability of the raw ratio in Eq.~\eqref{eq:rawratio}. The $k_1$ estimator $\Delta$ has zero expected gradient and provides no restoring force. ESPO uses the quadratic $k_2$ estimator,
+\begin{equation}
+\widehat{\mathrm{KL}}_{k_2}=\tfrac12\big(\elbo_\theta(y^{(i)}\mid x)-\elbo_{\pref}(y^{(i)}\mid x)\big)^2,
+\end{equation}
+whose gradient is a correct estimate of the gradient of $\mathrm{KL}(\pi_\theta\,\|\,\pi_{\pref})$ and has no exponential blow-up.
+
+\paragraph{Variance reduction.} Because RL exponentiates differences of Monte Carlo ELBO estimates, noise matters. ESPO uses $M=2$ Monte Carlo samples per answer with two standard tricks. \emph{Antithetic sampling} shares the same masking level and mask positions when estimating $\elbo_\theta$, $\elbo_{\pold}$ and $\elbo_{\pref}$, so that most of the masking noise cancels in their differences. \emph{Coupled sampling} pairs each mask with its complement, so that every token is scored exactly once per pair.
+
+\begin{algorithm}[H]
+\caption{ESPO (one generation round)}
+\begin{algorithmic}[1]
+\State Sample prompts $x$; for each, generate $G$ answers $y^{(1)},\dots,y^{(G)}$ with the current policy using the diffusion sampler.
+\State Compute rewards $R(x,y^{(i)})$ and group-relative advantages $\hat A^{(i)}$.
+\State Draw mask seeds once and share them between $\theta$, $\pold$ and $\pref$ (antithetic sampling).
+\State Without gradients, compute $\elbo_{\pold}(y^{(i)}\mid x)$ and $\elbo_{\pref}(y^{(i)}\mid x)$.
+\For{$j=1,\dots,\mu$}
+  \State Estimate $\elbo_\theta(y^{(i)}\mid x)$ with $M$ coupled Monte Carlo samples.
+  \State $\rho^{(i)}\gets\exp\big((\elbo_\theta-\elbo_{\pold})/L\big)$
+  \State $\mathcal J\gets\frac1G\sum_i\min\big(\rho^{(i)}\hat A^{(i)},\mathrm{clip}(\rho^{(i)},1\pm\epsilon)\hat A^{(i)}\big)-\beta\,\widehat{\mathrm{KL}}_{k_2}$
+  \State Take one optimiser step on $-\mathcal J$.
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Cost.} With a model of $N$ parameters, sequence length $D$, $K$ sampling steps, $\mu$ policy updates and $M$ Monte Carlo samples, the paper estimates the training cost per sample at $2ND(K+6\mu M)$ FLOPs. Generation ($K$) dominates, so raising $M$ from 1 to 4 increases FLOPs by only $47\%$ (wall-clock $+61\%$ on H200 GPUs). By comparison, the cost of the ELBO-based DPO method VRPO grows roughly linearly with $M$.
+
+\subsection{Experimental setup}
+
+ESPO is applied directly to LLaDA-8B-Instruct and Dream-7B-Instruct, with no task-specific SFT. The benchmarks cover mathematics (GSM8K, MATH), coding (HumanEval, MBPP and their EvalPlus variants, trained on a subset of AceCoder-87K) and planning (Countdown and Sudoku, on synthetic training data following d1). A separate model is trained for each task. Math and planning use LoRA ($r=128$, $\alpha=64$, learning rate $3\times10^{-6}$); coding uses full fine-tuning. All runs use $\mu=8$ and $M=2$, with group size $G=6$ for GSM8K, Countdown and Sudoku, $G=16$ for MATH and $G=10$ for code. Models are trained with a generation length of 256 and evaluated at 128, 256 and 512. LLaDA uses low-confidence remasking with semi-autoregressive blocks of 32 tokens; on the planning tasks it unmasks 2 tokens per step. The baselines are d1 (diffu-GRPO) and wd1.
+
+\subsection{Main results}
+
+Table~\ref{tab:paper-results} summarises the results averaged over the three generation lengths.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Accuracy (\%) reported in the paper, averaged over generation lengths 128, 256 and 512. $\Delta$ is the gain of ESPO over the base model. Coding results are reported for LLaDA only.}
+\label{tab:paper-results}
+\begin{tabular}{lcccccc}
+\toprule
+Model & GSM8K & MATH & Countdown & Sudoku & HumanEval & MBPP \\
+\midrule
+LLaDA-8B-Instruct & 75.9 & 37.0 & 18.7 & 15.7 & 37.8 & 37.8 \\
+\quad + d1 (diffu-GRPO) & 78.0 & 37.7 & 33.9 & 22.2 & 37.2 & 36.5 \\
+\quad + wd1 & 80.1 & 36.9 & 48.3 & 23.1 & 37.2 & 36.5 \\
+\quad + ESPO & \textbf{82.0} & \textbf{39.5} & \textbf{81.0} & \textbf{86.0} & \textbf{40.1} & \textbf{45.4} \\
+\quad $\Delta$ & +6.1 & +2.5 & +62.3 & +70.3 & +2.3 & +7.6 \\
+\midrule
+Dream-7B-Instruct & 79.3 & 44.0 & 11.2 & 8.5 & -- & -- \\
+\quad + d1 (diffu-GRPO) & 80.2 & 45.1 & 30.8 & 61.7 & -- & -- \\
+\quad + wd1 & 80.5 & 45.8 & 36.3 & 33.0 & -- & -- \\
+\quad + ESPO & \textbf{81.3} & \textbf{46.0} & \textbf{66.8} & \textbf{71.8} & -- & -- \\
+\quad $\Delta$ & +2.0 & +2.0 & +55.6 & +63.3 & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Planning.} The largest gains are on the planning tasks. On Countdown, ESPO beats the strongest token-level baseline by 20--40 points; on Sudoku (LLaDA), it reaches 86.0\% against 23.1\% for wd1. The authors attribute this to the tasks' need for global consistency: one wrong digit invalidates a whole Sudoku grid, and a sequence-level objective assigns credit to the answer as a whole. In the training curves, d1 and wd1 stagnate at low reward on Sudoku, while ESPO converges quickly to a near-optimal policy.
+  \item \textbf{Mathematics and coding.} The gains are smaller (2--8 points), since the knowledge of the base model limits how much RL alone can add. They are consistently positive, and on coding ESPO is competitive with LLaDA-1.5, which was trained on a much larger private dataset.
+  \item \textbf{Length generalisation.} Although every model is trained at length 256, the improvements carry over to lengths 128 and 512.
+\end{itemize}
+
+\subsection{Ablations}
+
+\begin{itemize}
+  \item \textbf{Action space $\times$ likelihood proxy} (Sudoku). Of the four combinations, both mean-field variants fail to learn. Token-level ELBO learns at first and then becomes unstable and collapses. Sequence-level ELBO (ESPO) is the only variant that learns quickly and stably to the highest reward.
+  \item \textbf{KL estimator} (Sudoku). $k_2$ trains stably to the highest reward, $k_3$ stagnates at a low reward, and $k_1$ fluctuates and then collapses to zero partway through training.
+  \item \textbf{Number of Monte Carlo samples.} More samples always improve stability. On Sudoku, $M=2$ or $4$ converges much faster than $M=1$; on the sparse-reward Countdown task, the benefit is small.
+  \item \textbf{Policy updates per batch $\mu$.} ESPO is robust to $\mu$ from 8 to 72 on both planning tasks, with similar final rewards; smaller $\mu$ converges faster at first on Sudoku.
+\end{itemize}
+
+\subsection{Takeaways and limitations}
+
+ESPO's central claim is that the ELBO is a meaningful likelihood proxy only at the sequence level, so RL for dLLMs should treat the whole answer as a single action. Normalising the log-ratio by length and using the $k_2$ KL estimator make this practical at scale. Two limitations are relevant to our extension. First, the ELBO describes the likelihood averaged over random unmasking orders, whereas the rollouts come from a specific confidence-based, semi-autoregressive sampler, so the importance ratio is computed for a slightly different distribution from the one that produced the samples. Second, the gains depend heavily on the task: they are dramatic on planning puzzles and modest on knowledge-bound benchmarks.
 
 \section{Extension}
 
