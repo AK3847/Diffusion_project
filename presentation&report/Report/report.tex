@@ -15,6 +15,7 @@
 \usepackage{graphicx}
 \usepackage{subcaption}
 \usepackage{xcolor}
+\usepackage[round,authoryear]{natbib}
 \usepackage[hidelinks]{hyperref}
 \usepackage{siunitx}
 \usepackage{float}
@@ -43,30 +44,30 @@
 
 \subsection{Problem and motivation}
 
-Reinforcement learning with verifiable rewards (RLVR), most commonly through GRPO, has become the standard way to improve the reasoning of autoregressive (AR) language models. 
-Diffusion large language models (dLLMs) such as LLaDA-8B and Dream-7B are a competitive alternative to AR models. 
+Reinforcement learning with verifiable rewards (RLVR), most commonly through GRPO~\citep{shao2024deepseekmath}, has become the standard way to improve the reasoning of autoregressive (AR) language models~\citep{guo2025deepseekr1}. 
+Diffusion large language models (dLLMs) such as LLaDA-8B~\citep{nie2025llada} and Dream-7B~\citep{ye2025dream} are a competitive alternative to AR models~\citep{sahoo2024mdlm,shi2024md4,ou2024radd}. 
 A masked diffusion model starts from an answer made entirely of mask tokens \M{} and fills the blanks over several denoising steps,
- in any order, using a bidirectional Transformer. The paper asks how RL should be carried over to such models.
+in any order, using a bidirectional Transformer. The paper asks how RL should be carried over to such models.
 
 The obstacle is the likelihood. GRPO is built on the AR factorisation $\pi_\theta(y\mid x)=\prod_{k=1}^{L}\pi_\theta(y^k\mid x,y^{<k})$ and on the token-level importance ratio:
 \begin{equation}
 J_{\mathrm{GRPO}}=\E\!\left[\frac1G\sum_{i=1}^{G}\frac{1}{|y^{(i)}|}\sum_{k=1}^{|y^{(i)}|}\min\!\Big(\rho^{k,(i)}\hat A^{(i)},\ \mathrm{clip}(\rho^{k,(i)},1-\epsilon,1+\epsilon)\hat A^{(i)}\Big)\right]-\beta\,D_{\mathrm{KL}}(\pi_\theta\,\|\,\pi_{\pref}),
 \label{eq:grpo}
 \end{equation}
-where $\rho^{k,(i)}=\pi_\theta(y^{k,(i)}\mid x,y^{<k,(i)})/\pi_{\pold}(y^{k,(i)}\mid x,y^{<k,(i)})$ is the token-level importance ratio and $\hat A^{(i)}=R(x,y^{(i)})-\frac1G\sum_j R(x,y^{(j)})$ is the group-relative advantage. A dLLM never produces ``token $k$ given the tokens to its left'', so the conditional $\pi_\theta(y^k\mid x,y^{<k})$ is either undefined or very expensive to compute. The exact sequence likelihood is also intractable: it is a sum over every order and schedule in which the answer could have been unmasked. What a dLLM does offer is the evidence lower bound (ELBO), which is also its training objective:
+where $\rho^{k,(i)}=\pi_\theta(y^{k,(i)}\mid x,y^{<k,(i)})/\pi_{\pold}(y^{k,(i)}\mid x,y^{<k,(i)})$ is the token-level importance ratio and $\hat A^{(i)}=R(x,y^{(i)})-\frac1G\sum_j R(x,y^{(j)})$ is the group-relative advantage. A dLLM never produces ``token $k$ given the tokens to its left'', so the conditional $\pi_\theta(y^k\mid x,y^{<k})$ is either undefined or very expensive to compute. The exact sequence likelihood is also intractable: it is a sum over every order and schedule in which the answer could have been unmasked. What a dLLM does offer is the evidence lower bound (ELBO), which is also its training objective~\citep{sahoo2024mdlm,shi2024md4,ou2024radd}:
 \begin{equation}
 \elbo_\theta(y\mid x)=\E_{t\sim\mathcal U[0,1]}\,\E_{y_t\sim q_t(\cdot\mid y,x)}\!\left[\frac1t\sum_{i=1}^{L}\mathbf 1[y_t^i=\M]\log p_\theta(y^i\mid y_t,x)\right]\le\log\pi_\theta(y\mid x),
 \label{eq:elbo}
 \end{equation}
-where the forward process $q_t$ masks each answer token independently with probability $t$. In practice a lower-variance version is used, which samples the number of masked tokens $l\sim\mathcal U\{1,\dots,L\}$ and uses the weight $L/l$. Equivalently, the ELBO is the average, over random generation orders, of an AR-style log-likelihood taken in that order.
+where the forward process $q_t$ masks each answer token independently with probability $t$. In practice a lower-variance version is used~\citep{ou2024radd,nie2025llada,zhu2025llada15}, which samples the number of masked tokens $l\sim\mathcal U\{1,\dots,L\}$ and uses the weight $L/l$. Equivalently, the ELBO is the average, over random generation orders, of an AR-style log-likelihood taken in that order.
 
 \subsection{Gaps in prior work}
 
 Earlier dLLM-RL methods keep GRPO's token-level structure and substitute a proxy for the missing per-token conditional:
 \begin{itemize}
-  \item \textbf{Mean-field} (d1/diffu-GRPO, wd1) uses $\log p_\theta(y^k\mid x)$ with the whole answer masked. It needs one forward pass, but it predicts every token with no answer context, which is not how the model generates.
-  \item \textbf{Token-level ELBO} (UniGRPO, Coupled-GRPO) uses token $k$'s share of Eq.~\eqref{eq:elbo}, $\elbo^k_\theta(y\mid x)$. The sum $\sum_k\elbo^k_\theta=\elbo_\theta$ bounds the \emph{sequence} log-likelihood, but a single term $\elbo^k_\theta$ is not a conditional likelihood of anything. Plugging it into Eq.~\eqref{eq:grpo} therefore introduces an inconsistency of unknown size.
-  \item \textbf{Trajectory-level} methods (LLaDOU) treat every denoising step as an action and score the exact sampling path. This is correct, but it needs back-propagation through all $K$ denoising steps for each sample, making it $K$ times more expensive.
+  \item \textbf{Mean-field} (d1/diffu-GRPO~\citep{zhao2025d1}, wd1~\citep{tang2025wd1}) uses $\log p_\theta(y^k\mid x)$ with the whole answer masked. It needs one forward pass, but it predicts every token with no answer context, which is not how the model generates.
+  \item \textbf{Token-level ELBO} (UniGRPO~\citep{yang2025mmada}, Coupled-GRPO~\citep{gong2025diffucoder}) uses token $k$'s share of Eq.~\eqref{eq:elbo}, $\elbo^k_\theta(y\mid x)$. The sum $\sum_k\elbo^k_\theta=\elbo_\theta$ bounds the \emph{sequence} log-likelihood, but a single term $\elbo^k_\theta$ is not a conditional likelihood of anything. Plugging it into Eq.~\eqref{eq:grpo} therefore introduces an inconsistency of unknown size.
+  \item \textbf{Trajectory-level} methods (LLaDOU~\citep{huang2025lladou}) treat every denoising step as an action and score the exact sampling path. This is correct, but it needs back-propagation through all $K$ denoising steps for each sample, making it $K$ times more expensive.
 \end{itemize}
 The paper argues that the problem is the token-level decomposition itself, not the choice of proxy: the algorithm should be adapted to the sequence-level nature of dLLMs, rather than forcing a dLLM into an AR action space.
 
@@ -82,20 +83,20 @@ J_{\mathrm{seq}}=\E\!\left[\frac1G\sum_{i=1}^{G}\min\!\Big(\rho^{(i)}_{\mathrm{s
 \end{gather}
 The ELBO is a valid lower bound at the sequence level, so this substitution keeps the objective consistent.
 
-\paragraph{2. Per-token normalisation of the ratio.} The ELBO is a sum over $L$ tokens, so the raw log-ratio grows linearly with $L$. A per-token shift of only $0.02$ nats with $L=256$ already gives a ratio of $e^{5.1}\approx167$, far outside any clip range, and the vanilla objective of Eq.~\eqref{eq:seq} is unusable in practice. Following GSPO, ESPO divides the log-ratio by $L$:
+\paragraph{2. Per-token normalisation of the ratio.} The ELBO is a sum over $L$ tokens, so the raw log-ratio grows linearly with $L$. A per-token shift of only $0.02$ nats with $L=256$ already gives a ratio of $e^{5.1}\approx167$, far outside any clip range, and the vanilla objective of Eq.~\eqref{eq:seq} is unusable in practice. Following GSPO~\citep{zheng2025gspo}, ESPO divides the log-ratio by $L$:
 \begin{equation}
 \rho^{(i)}_{\mathrm{seq}}=\exp\!\Big(\tfrac{1}{L}\big[\elbo_\theta(y^{(i)}\mid x)-\elbo_{\pold}(y^{(i)}\mid x)\big]\Big).
 \label{eq:normratio}
 \end{equation}
 This is the geometric-mean per-token ratio, which stays near $1$ on the scale where $\epsilon=0.2$ is meaningful. Without clipping, the gradient of $\rho\hat A$ is $\hat A\,\rho\,\tfrac1L\nabla_\theta\elbo_\theta(y\mid x)$. ESPO is therefore a reward-weighted masked-diffusion training step on the model's own samples: good answers are reinforced through the same objective the model was pre-trained with, and bad answers are pushed down.
 
-\paragraph{3. A stable KL estimator.} The KL penalty is estimated from the ELBO gap $\Delta=\elbo_\theta(y)-\elbo_{\pref}(y)$. The $k_3$ estimator $e^{-\Delta}-1+\Delta$, which is GRPO's default for AR models, contains an exponential and reintroduces the instability of the raw ratio in Eq.~\eqref{eq:rawratio}. The $k_1$ estimator $\Delta$ has zero expected gradient and provides no restoring force. ESPO uses the quadratic $k_2$ estimator,
+\paragraph{3. A stable KL estimator.} The KL penalty is estimated with the estimators of \citet{schulman2020klapprox}, applied to the ELBO gap $\Delta=\elbo_\theta(y)-\elbo_{\pref}(y)$. The $k_3$ estimator $e^{-\Delta}-1+\Delta$, which is GRPO's default for AR models~\citep{shao2024deepseekmath}, contains an exponential and reintroduces the instability of the raw ratio in Eq.~\eqref{eq:rawratio}. The $k_1$ estimator $\Delta$ has zero expected gradient and provides no restoring force. ESPO uses the quadratic $k_2$ estimator,
 \begin{equation}
 \widehat{\mathrm{KL}}_{k_2}=\tfrac12\big(\elbo_\theta(y^{(i)}\mid x)-\elbo_{\pref}(y^{(i)}\mid x)\big)^2,
 \end{equation}
-whose gradient is a correct estimate of the gradient of $\mathrm{KL}(\pi_\theta\,\|\,\pi_{\pref})$ and has no exponential blow-up.
+whose gradient is a correct estimate of the gradient of $\mathrm{KL}(\pi_\theta\,\|\,\pi_{\pref})$~\citep{tang2025kl} and has no exponential blow-up.
 
-\paragraph{Variance reduction.} Because RL exponentiates differences of Monte Carlo ELBO estimates, noise matters. ESPO uses $M=2$ Monte Carlo samples per answer with two standard tricks. \emph{Antithetic sampling} shares the same masking level and mask positions when estimating $\elbo_\theta$, $\elbo_{\pold}$ and $\elbo_{\pref}$, so that most of the masking noise cancels in their differences. \emph{Coupled sampling} pairs each mask with its complement, so that every token is scored exactly once per pair.
+\paragraph{Variance reduction.} Because RL exponentiates differences of Monte Carlo ELBO estimates, noise matters. ESPO uses $M=2$ Monte Carlo samples per answer with two standard tricks. \emph{Antithetic sampling}~\citep{zhu2025llada15} shares the same masking level and mask positions when estimating $\elbo_\theta$, $\elbo_{\pold}$ and $\elbo_{\pref}$, so that most of the masking noise cancels in their differences. \emph{Coupled sampling}~\citep{gong2025diffucoder} pairs each mask with its complement, so that every token is scored exactly once per pair.
 
 \begin{algorithm}[H]
 \caption{ESPO (one generation round)}
@@ -113,11 +114,11 @@ whose gradient is a correct estimate of the gradient of $\mathrm{KL}(\pi_\theta\
 \end{algorithmic}
 \end{algorithm}
 
-\paragraph{Cost.} With a model of $N$ parameters, sequence length $D$, $K$ sampling steps, $\mu$ policy updates and $M$ Monte Carlo samples, the paper estimates the training cost per sample at $2ND(K+6\mu M)$ FLOPs. Generation ($K$) dominates, so raising $M$ from 1 to 4 increases FLOPs by only $47\%$ (wall-clock $+61\%$ on H200 GPUs). By comparison, the cost of the ELBO-based DPO method VRPO grows roughly linearly with $M$.
+\paragraph{Cost.} With a model of $N$ parameters, sequence length $D$, $K$ sampling steps, $\mu$ policy updates and $M$ Monte Carlo samples, the paper estimates (following \citealp{kaplan2020scaling}) the training cost per sample at $2ND(K+6\mu M)$ FLOPs. Generation ($K$) dominates, so raising $M$ from 1 to 4 increases FLOPs by only $47\%$ (wall-clock $+61\%$ on H200 GPUs). By comparison, the cost of the ELBO-based DPO method VRPO~\citep{zhu2025llada15} grows roughly linearly with $M$.
 
 \subsection{Experimental setup}
 
-ESPO is applied directly to LLaDA-8B-Instruct and Dream-7B-Instruct, with no task-specific SFT. The benchmarks cover mathematics (GSM8K, MATH), coding (HumanEval, MBPP and their EvalPlus variants, trained on a subset of AceCoder-87K) and planning (Countdown and Sudoku, on synthetic training data following d1). A separate model is trained for each task. Math and planning use LoRA ($r=128$, $\alpha=64$, learning rate $3\times10^{-6}$); coding uses full fine-tuning. All runs use $\mu=8$ and $M=2$, with group size $G=6$ for GSM8K, Countdown and Sudoku, $G=16$ for MATH and $G=10$ for code. Models are trained with a generation length of 256 and evaluated at 128, 256 and 512. LLaDA uses low-confidence remasking with semi-autoregressive blocks of 32 tokens; on the planning tasks it unmasks 2 tokens per step. The baselines are d1 (diffu-GRPO) and wd1.
+ESPO is applied directly to LLaDA-8B-Instruct and Dream-7B-Instruct, with no task-specific SFT. The benchmarks cover mathematics (GSM8K~\citep{cobbe2021gsm8k}, MATH~\citep{hendrycks2021math}), coding (HumanEval~\citep{chen2021humaneval}, MBPP~\citep{austin2021mbpp} and their EvalPlus variants~\citep{liu2023evalplus}, trained on a subset of AceCoder-87K~\citep{zeng2025acecoder}) and planning (Countdown and Sudoku~\citep{ye2024beyond}, on synthetic training data following d1~\citep{zhao2025d1}). A separate model is trained for each task. Math and planning use LoRA~\citep{hu2022lora} ($r=128$, $\alpha=64$, learning rate $3\times10^{-6}$); coding uses full fine-tuning. All runs use $\mu=8$ and $M=2$, with group size $G=6$ for GSM8K, Countdown and Sudoku, $G=16$ for MATH and $G=10$ for code. Models are trained with a generation length of 256 and evaluated at 128, 256 and 512. LLaDA uses low-confidence remasking~\citep{chang2022maskgit} with semi-autoregressive blocks~\citep{arriola2025block} of 32 tokens; on the planning tasks it unmasks 2 tokens per step. The baselines are d1 (diffu-GRPO)~\citep{zhao2025d1} and wd1~\citep{tang2025wd1}.
 
 \subsection{Main results}
 
@@ -149,7 +150,7 @@ Dream-7B-Instruct & 79.3 & 44.0 & 11.2 & 8.5 & -- & -- \\
 
 \begin{itemize}
   \item \textbf{Planning.} The largest gains are on the planning tasks. On Countdown, ESPO beats the strongest token-level baseline by 20--40 points; on Sudoku (LLaDA), it reaches 86.0\% against 23.1\% for wd1. The authors attribute this to the tasks' need for global consistency: one wrong digit invalidates a whole Sudoku grid, and a sequence-level objective assigns credit to the answer as a whole. In the training curves, d1 and wd1 stagnate at low reward on Sudoku, while ESPO converges quickly to a near-optimal policy.
-  \item \textbf{Mathematics and coding.} The gains are smaller (2--8 points), since the knowledge of the base model limits how much RL alone can add. They are consistently positive, and on coding ESPO is competitive with LLaDA-1.5, which was trained on a much larger private dataset.
+  \item \textbf{Mathematics and coding.} The gains are smaller (2--8 points), since the knowledge of the base model limits how much RL alone can add. They are consistently positive, and on coding ESPO is competitive with LLaDA-1.5~\citep{zhu2025llada15}, which was trained on a much larger private dataset.
   \item \textbf{Length generalisation.} Although every model is trained at length 256, the improvements carry over to lengths 128 and 512.
 \end{itemize}
 
@@ -169,4 +170,223 @@ ESPO's central claim is that the ELBO is a meaningful likelihood proxy only at t
 \section{Extension}
 
 \section{Results}
+
+% Bibliography is embedded so the report builds with pdflatex alone (no BibTeX pass needed).
+% To add a reference, copy an existing \bibitem and cite it with \citep{key} / \citet{key}.
+\begin{thebibliography}{30}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Arriola et~al.(2025)Arriola, Gokaslan, Chiu, Yang, Qi, Han, Sahoo, and
+  Kuleshov]{arriola2025block}
+Marianne Arriola, Aaron Gokaslan, Justin~T. Chiu, Zhihan Yang, Zhixuan Qi,
+  Jiaqi Han, Subham~Sekhar Sahoo, and Volodymyr Kuleshov.
+\newblock Block diffusion: Interpolating between autoregressive and diffusion
+  language models.
+\newblock In \emph{International Conference on Learning Representations}, 2025.
+
+\bibitem[Austin et~al.(2021{\natexlab{a}})Austin, Johnson, Ho, Tarlow, and
+  van~den Berg]{austin2021d3pm}
+Jacob Austin, Daniel~D. Johnson, Jonathan Ho, Daniel Tarlow, and Rianne van~den
+  Berg.
+\newblock Structured denoising diffusion models in discrete state-spaces.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  2021{\natexlab{a}}.
+
+\bibitem[Austin et~al.(2021{\natexlab{b}})Austin, Odena, Nye, Bosma,
+  Michalewski, Dohan, Jiang, Cai, Terry, Le, et~al.]{austin2021mbpp}
+Jacob Austin, Augustus Odena, Maxwell Nye, Maarten Bosma, Henryk Michalewski,
+  David Dohan, Ellen Jiang, Carrie Cai, Michael Terry, Quoc Le, et~al.
+\newblock Program synthesis with large language models.
+\newblock \emph{arXiv preprint arXiv:2108.07732}, 2021{\natexlab{b}}.
+
+\bibitem[Chang et~al.(2022)Chang, Zhang, Jiang, Liu, and
+  Freeman]{chang2022maskgit}
+Huiwen Chang, Han Zhang, Lu~Jiang, Ce~Liu, and William~T. Freeman.
+\newblock {MaskGIT}: Masked generative image transformer.
+\newblock In \emph{IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition}, pages 11305--11315, 2022.
+
+\bibitem[Chen et~al.(2021)Chen, Tworek, Jun, Yuan, Pinto, Kaplan, Edwards,
+  Burda, Joseph, Brockman, et~al.]{chen2021humaneval}
+Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde de~Oliveira
+  Pinto, Jared Kaplan, Harri Edwards, Yuri Burda, Nicholas Joseph, Greg
+  Brockman, et~al.
+\newblock Evaluating large language models trained on code.
+\newblock \emph{arXiv preprint arXiv:2107.03374}, 2021.
+
+\bibitem[Cobbe et~al.(2021)Cobbe, Kosaraju, Bavarian, Chen, Jun, Kaiser,
+  Plappert, Tworek, Hilton, Nakano, Hesse, and Schulman]{cobbe2021gsm8k}
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz
+  Kaiser, Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano,
+  Christopher Hesse, and John Schulman.
+\newblock Training verifiers to solve math word problems.
+\newblock \emph{arXiv preprint arXiv:2110.14168}, 2021.
+
+\bibitem[Gong et~al.(2025)Gong, Zhang, Zheng, Gu, Jaitly, Kong, and
+  Zhang]{gong2025diffucoder}
+Shansan Gong, Ruixiang Zhang, Huangjie Zheng, Jiatao Gu, Navdeep Jaitly,
+  Lingpeng Kong, and Yizhe Zhang.
+\newblock {DiffuCoder}: Understanding and improving masked diffusion models for
+  code generation.
+\newblock \emph{arXiv preprint}, 2025.
+
+\bibitem[Guo et~al.(2025)Guo, Yang, Zhang, Song, Zhang, Xu, Zhu, Ma, Wang, Bi,
+  et~al.]{guo2025deepseekr1}
+Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Ruoyu Zhang, Runxin Xu,
+  Qihao Zhu, Shirong Ma, Peiyi Wang, Xiao Bi, et~al.
+\newblock {DeepSeek-R1}: Incentivizing reasoning capability in {LLMs} via
+  reinforcement learning.
+\newblock \emph{arXiv preprint arXiv:2501.12948}, 2025.
+
+\bibitem[Hendrycks et~al.(2021)Hendrycks, Burns, Kadavath, Arora, Basart, Tang,
+  Song, and Steinhardt]{hendrycks2021math}
+Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric
+  Tang, Dawn Song, and Jacob Steinhardt.
+\newblock Measuring mathematical problem solving with the {MATH} dataset.
+\newblock In \emph{Advances in Neural Information Processing Systems (Datasets
+  and Benchmarks)}, 2021.
+
+\bibitem[Hu et~al.(2022)Hu, Shen, Wallis, Allen-Zhu, Li, Wang, Wang, and
+  Chen]{hu2022lora}
+Edward~J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean
+  Wang, Lu~Wang, and Weizhu Chen.
+\newblock {LoRA}: Low-rank adaptation of large language models.
+\newblock In \emph{International Conference on Learning Representations}, 2022.
+
+\bibitem[Huang et~al.(2025)Huang, Chen, Wang, Li, and Qi]{huang2025lladou}
+Zemin Huang, Zhiyang Chen, Zijun Wang, Tiancheng Li, and Guo-Jun Qi.
+\newblock Reinforcing the diffusion chain of lateral thought with diffusion
+  language models.
+\newblock \emph{arXiv preprint arXiv:2505.10446}, 2025.
+
+\bibitem[Kaplan et~al.(2020)Kaplan, McCandlish, Henighan, Brown, Chess, Child,
+  Gray, Radford, Wu, and Amodei]{kaplan2020scaling}
+Jared Kaplan, Sam McCandlish, Tom Henighan, Tom~B. Brown, Benjamin Chess, Rewon
+  Child, Scott Gray, Alec Radford, Jeffrey Wu, and Dario Amodei.
+\newblock Scaling laws for neural language models.
+\newblock \emph{arXiv preprint arXiv:2001.08361}, 2020.
+
+\bibitem[Liu et~al.(2023)Liu, Xia, Wang, and Zhang]{liu2023evalplus}
+Jiawei Liu, Chunqiu~Steven Xia, Yuyao Wang, and Lingming Zhang.
+\newblock Is your code generated by {ChatGPT} really correct? {R}igorous
+  evaluation of large language models for code generation.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2023.
+
+\bibitem[Lou et~al.(2024)Lou, Meng, and Ermon]{lou2024sedd}
+Aaron Lou, Chenlin Meng, and Stefano Ermon.
+\newblock Discrete diffusion modeling by estimating the ratios of the data
+  distribution.
+\newblock In \emph{International Conference on Machine Learning}, 2024.
+
+\bibitem[Nie et~al.(2025)Nie, Zhu, You, Zhang, Ou, Hu, Zhou, Lin, Wen, and
+  Li]{nie2025llada}
+Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu, Jun Zhou,
+  Yankai Lin, Ji-Rong Wen, and Chongxuan Li.
+\newblock Large language diffusion models.
+\newblock \emph{arXiv preprint arXiv:2502.09992}, 2025.
+
+\bibitem[Ou et~al.(2024)Ou, Nie, Xue, Zhu, Sun, Li, and Li]{ou2024radd}
+Jingyang Ou, Shen Nie, Kaiwen Xue, Fengqi Zhu, Jiacheng Sun, Zhenguo Li, and
+  Chongxuan Li.
+\newblock Your absorbing discrete diffusion secretly models the conditional
+  distributions of clean data.
+\newblock \emph{arXiv preprint arXiv:2406.03736}, 2024.
+
+\bibitem[Ou et~al.(2025)Ou, Han, Xu, Xu, Xie, Ermon, Wu, and Li]{ou2025espo}
+Jingyang Ou, Jiaqi Han, Minkai Xu, Shaoxuan Xu, Jianwen Xie, Stefano Ermon,
+  Yi~Wu, and Chongxuan Li.
+\newblock Principled {RL} for diffusion {LLMs} emerges from a sequence-level
+  perspective.
+\newblock \emph{arXiv preprint arXiv:2512.03759}, 2025.
+
+\bibitem[Sahoo et~al.(2024)Sahoo, Arriola, Schiff, Gokaslan, Marroquin, Chiu,
+  Rush, and Kuleshov]{sahoo2024mdlm}
+Subham~S. Sahoo, Marianne Arriola, Yair Schiff, Aaron Gokaslan, Edgar
+  Marroquin, Justin~T. Chiu, Alexander Rush, and Volodymyr Kuleshov.
+\newblock Simple and effective masked diffusion language models.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2024.
+
+\bibitem[Schulman(2020)]{schulman2020klapprox}
+John Schulman.
+\newblock Approximating {KL} divergence.
+\newblock \url{http://joschu.net/blog/kl-approx.html}, 2020.
+
+\bibitem[Shao et~al.(2024)Shao, Wang, Zhu, Xu, Song, Bi, Zhang, Zhang, Li, Wu,
+  and Guo]{shao2024deepseekmath}
+Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei
+  Zhang, Mingchuan Zhang, Y.~K. Li, Y.~Wu, and Daya Guo.
+\newblock {DeepSeekMath}: Pushing the limits of mathematical reasoning in open
+  language models.
+\newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\bibitem[Shi et~al.(2024)Shi, Han, Wang, Doucet, and Titsias]{shi2024md4}
+Jiaxin Shi, Kehang Han, Zhe Wang, Arnaud Doucet, and Michalis~K. Titsias.
+\newblock Simplified and generalized masked diffusion for discrete data.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2024.
+
+\bibitem[Tang et~al.(2025)Tang, Dolga, Yoon, and Bogunovic]{tang2025wd1}
+Xiaohang Tang, Rares Dolga, Sangwoong Yoon, and Ilija Bogunovic.
+\newblock wd1: Weighted policy optimization for reasoning in diffusion language
+  models.
+\newblock \emph{arXiv preprint}, 2025.
+
+\bibitem[Tang and Munos(2025)]{tang2025kl}
+Yunhao Tang and R{\'e}mi Munos.
+\newblock On a few pitfalls in {KL} divergence gradient estimation for {RL}.
+\newblock \emph{arXiv preprint arXiv:2506.09477}, 2025.
+
+\bibitem[Yang et~al.(2025)Yang, Tian, Li, Zhang, Shen, Tong, and
+  Wang]{yang2025mmada}
+Ling Yang, Ye~Tian, Bowen Li, Xinchen Zhang, Ke~Shen, Yunhai Tong, and Mengdi
+  Wang.
+\newblock {MMaDA}: Multimodal large diffusion language models.
+\newblock \emph{arXiv preprint arXiv:2505.15809}, 2025.
+
+\bibitem[Ye et~al.(2024)Ye, Gao, Gong, Zheng, Jiang, Li, and
+  Kong]{ye2024beyond}
+Jiacheng Ye, Jiahui Gao, Shansan Gong, Lin Zheng, Xin Jiang, Zhenguo Li, and
+  Lingpeng Kong.
+\newblock Beyond autoregression: Discrete diffusion for complex reasoning and
+  planning.
+\newblock \emph{arXiv preprint}, 2024.
+
+\bibitem[Ye et~al.(2025)Ye, Xie, Zheng, Gao, Wu, Jiang, Li, and
+  Kong]{ye2025dream}
+Jiacheng Ye, Zhihui Xie, Lin Zheng, Jiahui Gao, Zirui Wu, Xin Jiang, Zhenguo
+  Li, and Lingpeng Kong.
+\newblock Dream 7{B}.
+\newblock \url{https://hkunlp.github.io/blog/2025/dream}, 2025.
+
+\bibitem[Zeng et~al.(2025)Zeng, Jiang, Wang, Nie, Chen, and
+  Chen]{zeng2025acecoder}
+Huaye Zeng, Dongfu Jiang, Haozhe Wang, Ping Nie, Xiaotong Chen, and Wenhu Chen.
+\newblock {AceCoder}: Acing coder {RL} via automated test-case synthesis.
+\newblock \emph{arXiv preprint arXiv:2502.01718}, 2025.
+
+\bibitem[Zhao et~al.(2025)Zhao, Gupta, Zheng, and Grover]{zhao2025d1}
+Siyan Zhao, Devaansh Gupta, Qinqing Zheng, and Aditya Grover.
+\newblock d1: Scaling reasoning in diffusion large language models via
+  reinforcement learning.
+\newblock \emph{arXiv preprint arXiv:2504.12216}, 2025.
+
+\bibitem[Zheng et~al.(2025)Zheng, Liu, Li, Chen, Yu, Gao, Dang, Liu, Men, Yang,
+  Zhou, and Lin]{zheng2025gspo}
+Chujie Zheng, Shixuan Liu, Mingze Li, Xiong-Hui Chen, Bowen Yu, Chang Gao, Kai
+  Dang, Yuqiong Liu, Rui Men, An~Yang, Jingren Zhou, and Junyang Lin.
+\newblock Group sequence policy optimization.
+\newblock \emph{arXiv preprint}, 2025.
+
+\bibitem[Zhu et~al.(2025)Zhu, Wang, Nie, Zhang, Wu, Hu, Zhou, Chen, Lin, Wen,
+  and Li]{zhu2025llada15}
+Fengqi Zhu, Rongzhen Wang, Shen Nie, Xiaolu Zhang, Chunwei Wu, Jun Hu, Jun
+  Zhou, Jianfei Chen, Yankai Lin, Ji-Rong Wen, and Chongxuan Li.
+\newblock {LLaDA} 1.5: Variance-reduced preference optimization for large
+  language diffusion models.
+\newblock \emph{arXiv preprint arXiv:2505.19223}, 2025.
+
+\end{thebibliography}
 \end{document}
