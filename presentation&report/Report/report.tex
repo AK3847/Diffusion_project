@@ -169,16 +169,196 @@ ESPO's central claim is that the ELBO is a meaningful likelihood proxy only at t
 
 \section{Extension}
 
+Our extension work had two parts. First, we reimplemented ESPO from scratch in plain PyTorch and ran it on hardware we could afford: a single consumer or cloud GPU instead of the paper's eight. This meant porting ESPO to a smaller \emph{block-diffusion} model and adding a supervised warm start where the small model could not explore. Second, we designed a new, much cheaper RL update for dLLMs, \emph{Counterfactual Mask-Branching Policy Optimization} (CMPO), and compared it with ESPO on the same model.
+
+\subsection{ESPO on a block-diffusion model}
+
+\paragraph{Model.} LLaDA-8B needs about 16\,GB for its bf16 weights alone, plus about 5\,GB for LoRA and optimiser states, so it does not fit faithfully on a 16--32\,GB GPU. We therefore used \texttt{JetLM/SDAR-1.7B-Chat}\footnote{\url{https://huggingface.co/JetLM/SDAR-1.7B-Chat}}, a block-diffusion model built on Qwen3-1.7B. SDAR splits the answer into blocks of $B$ tokens, generated left to right with a KV cache, and runs masked diffusion \emph{inside} each block~\citep{arriola2025block}. We used the variants with $B=4$ (Countdown) and $B=32$ (Sudoku, GSM8K). Rollouts use confidence-threshold decoding: at each step, every masked token whose confidence exceeds $0.9$ is committed.
+
+\paragraph{Block-causal ELBO.} ESPO's likelihood must match the model's generative structure. For a block-diffusion model, the ELBO factorises over blocks: block $b$ is denoised conditioned on the clean prompt and the clean blocks $1,\dots,b-1$. We implemented this exactly with a custom 4-D attention mask, so that one forward pass scores the masked tokens of every block, with each block attending to the clean versions of earlier blocks and to the noisy version of itself. Masks are drawn with the discrete-$l$ estimator and coupled (complementary) sampling, as in the paper.
+
+\paragraph{Training stack.} We train LoRA adapters ($r=64$, $\alpha=64$) on all attention and MLP projections. The reference policy is the same network with the adapter disabled, so it costs no extra memory. The implementation (\texttt{ESPO-implementation/}) has unit tests for the masking, ELBO edge cases, KL estimators, loss and task verifiers.
+
+\paragraph{Cheaper inner loop.} With the paper's $\mu=8$, one step took about 208\,s on an RTX~5090. We reduced this to about 49\,s by (i) using $\mu=2$ policy updates per batch and $M=1$ coupled Monte Carlo sample, and (ii) \emph{sharing ELBO masks across the $\mu$ updates}. With shared masks, $\elbo_{\pold}$ equals the first update's $\elbo_\theta$ and needs no separate pass, and $\elbo_{\pref}$ is computed once per batch instead of once per update. In isolation, shared masks cut the step time from 57.7\,s to 50.0\,s ($-13\%$). This is an approximation: the paper draws fresh masks for every update.
+
+\subsection{Cold-start SFT warm-up}
+
+On 4$\times$4 Sudoku, the base 1.7B model mostly copies the one-shot example grid from the prompt. It solves only 0.4\% of test puzzles exactly, so almost every rollout group has identical, near-zero reward and RL has no signal to learn from (Section~\ref{sec:res-espo}). We added a short supervised warm-up on the \emph{training} split only: 120 steps of the same block-diffusion ELBO loss on correctly formatted solutions. The SFT adapter is then merged into the base weights, so the reference policy for the following RL stage is the SFT model. We wrote an equivalent leak-free warm-up for Countdown, which generates target expressions with a small solver on training puzzles only.
+
+\subsection{CMPO: Counterfactual Mask-Branching Policy Optimization}
+
+\paragraph{Motivation.} ESPO's cost has two sources. It needs $G$ independent full rollouts per prompt to form a group-relative advantage, and every rollout's likelihood must be estimated with Monte Carlo ELBO passes, repeated for each of the $\mu$ inner updates. In our Countdown run, the policy updates took 64\% of each step. CMPO cuts both costs by making the members of a group differ \emph{only on a chosen set of positions}.
+
+\paragraph{Key observation.} If $G$ completions share every token except those in a set $\mathcal M$, they share the same context $z$ (the base completion with $\mathcal M$ masked). Under a masked-diffusion model, the predicted distribution at each masked position depends only on that context. One forward pass on $z$ therefore gives $\log\pi_\theta(y^{(g)}_i\mid z)$ for \emph{every} branch $g$ and every $i\in\mathcal M$. Reward differences between branches are also caused only by the tokens in $\mathcal M$ (plus later blocks, in block-diffusion mode), which gives clean, local credit assignment.
+
+\paragraph{One CMPO step.} For a batch of $P$ prompts:
+\begin{enumerate}
+  \item \textbf{Base rollout.} Generate one completion $y_p^{\text{base}}$ per prompt and record each token's confidence $c_{p,i}$.
+  \item \textbf{Mask.} Choose one block and mask $15$--$65\%$ of its tokens to form the shared state $z_p$. With probability $0.7$ the block and tokens with the lowest confidence are chosen; otherwise they are chosen at random.
+  \item \textbf{Branch.} Denoise $G$ counterfactual branches $y_p^{(1)},\dots,y_p^{(G)}$ from the same $z_p$. In block-diffusion mode, the blocks after the masked one are regenerated as well.
+  \item \textbf{Score and filter.} Score each branch with the task verifier and drop prompts whose branches all receive the same reward, keeping $P_{\text{act}}\le P$ active prompts.
+  \item \textbf{Single-pass update.} Run $\pi_\theta(\cdot\mid z_p)$ and $\pi_{\pref}(\cdot\mid z_p)$ once per active prompt and take one gradient step on the loss below.
+\end{enumerate}
+
+\paragraph{Objective.} With standardised advantages $\hat A_{p,g}=(r_{p,g}-\bar r_p)/(\sigma_{r,p}+10^{-4})$ and weights $w_{p,g}=\mathrm{softmax}_g(\hat A_{p,g}/\tau)$ (no gradient through $w$), CMPO minimises
+\begin{multline}
+\mathcal L_{\mathrm{CMPO}}=-\frac{1}{P_{\text{act}}}\sum_{p=1}^{P_{\text{act}}}\sum_{g=1}^{G}w_{p,g}\,\frac{1}{|\mathcal M_p|}\sum_{i\in\mathcal M_p}\log\pi_\theta\big(y^{(g)}_{p,i}\mid z_p\big)\\
++\frac{\beta}{P_{\text{act}}}\sum_{p=1}^{P_{\text{act}}}\frac{1}{|\mathcal M_p|}\sum_{i\in\mathcal M_p}\mathrm{KL}\big(\pi_\theta(\cdot\mid z_p)_i\,\big\|\,\pi_{\pref}(\cdot\mid z_p)_i\big),
+\label{eq:cmpo}
+\end{multline}
+with $\tau=0.5$ and $\beta=0.05$. The KL is computed exactly over the vocabulary at the masked positions, so unlike ESPO's $k_2$ estimate it has no Monte Carlo noise.
+
+\paragraph{Interpretation.} The first term is the projection step of KL-regularised policy improvement. The improved policy $\pi^\star(y)\propto\pi_{\pold}(y)\,e^{\hat A(y)/\tau}$ is approximated by the branches with self-normalised weights $w_{p,g}$, and projecting it back onto the model by maximum likelihood gives Eq.~\eqref{eq:cmpo}. This is the structure of MPO~\citep{abdolmaleki2018mpo} and advantage-weighted regression~\citep{peng2019awr}. With $\tau=0.5$ on standardised advantages, at least 97\% of the weight goes to the correct branches whenever rewards are binary, so CMPO behaves much like rejection-sampling fine-tuning~\citep{dong2023raft} localised to the model's uncertain tokens. Each batch gets exactly one gradient step, so $\theta=\pold$ when the loss is evaluated and no importance ratio or clipping is needed.
+
+\paragraph{Cost.} Table~\ref{tab:cost} compares the number of sequence passes per training step. CMPO's update is a single SFT-sized forward and backward pass per active prompt. Its generation is not $G$ times cheaper, however: a branch regenerates the masked block and everything after it.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Passes per training step with $P$ prompts, group size $G$, $\mu$ inner updates and $M$ coupled Monte Carlo samples (2 passes each).}
+\label{tab:cost}
+\begin{tabular}{p{3.3cm}p{5.6cm}p{5.2cm}}
+\toprule
+Phase & ESPO & CMPO \\
+\midrule
+Generation & $PG$ full rollouts & $P$ full rollouts $+$ $PG$ partial branches \\
+No-gradient scoring & $\elbo_{\pref}$ (and $\elbo_{\pold}$): up to $2\mu\cdot PG\cdot 2M$ & $\pi_{\pref}$: $P_{\text{act}}$ \\
+Forward $+$ backward & $\mu\cdot PG\cdot 2M$ & $P_{\text{act}}\le P$ \\
+Tokens receiving gradient & all $L$ tokens of every rollout & $|\mathcal M_p|$ tokens per prompt \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Known risks.} All weights in Eq.~\eqref{eq:cmpo} are positive, so tokens shared by every branch are reinforced regardless of reward. Because the branches come from a sampler that is sharper than the model's one-step marginals, this pushes towards lower entropy. The exact KL only anchors the masked positions. After the runs reported below, we implemented a variant (\texttt{loss\_mode=v3}) that contrasts a single best branch against the lower-reward branches with a bounded, signed preference loss, to remove this positive-only drift and the instability of dividing by a small reward standard deviation. All CMPO results in this report use the softmax-weighted objective of Eq.~\eqref{eq:cmpo}; v3 has not been evaluated yet.
+
 \section{Results}
+
+\subsection{Setup}
+
+All experiments use SDAR-1.7B-Chat with LoRA on single GPUs (RTX~5090, RTX~5060~Ti and NVIDIA~L4). We use three tasks with verifiable rewards:
+\begin{itemize}
+  \item \textbf{4$\times$4 Sudoku}: 500 unique test puzzles. The reward is ESPO's empty-cell accuracy, the fraction of blank cells filled correctly. We also report the exact-solve rate (all 16 cells correct).
+  \item \textbf{Countdown} (3 numbers): training prompts from \texttt{Jiayi-Pan/Countdown-Tasks-3to4} and the paper's 256-problem test set. The reward is 1 for a correct expression that uses each number exactly once, 0.1 for a well-formatted wrong answer, and 0 otherwise.
+  \item \textbf{GSM8K}: the full 1{,}319-problem test set.
+\end{itemize}
+Evaluation uses greedy decoding with a generation length of 256 for ESPO. The ESPO Countdown run uses group size $G=6$, 16 prompts per step, $\mu=2$, $M=1$ with shared masks, $\beta=3\times10^{-3}$, $\epsilon=0.2$ and learning rate $3\times10^{-6}$. CMPO uses $G=6$, 4 prompts per step, $\tau=0.5$, $\beta=0.05$ and learning rate $3\times10^{-5}$. The ESPO and CMPO runs used different model variants and decoding settings (for example block length 4 versus 32), so their step-0 accuracies differ. We therefore compare the \emph{gains} each method achieves, rather than absolute accuracies across methods.
+
+\subsection{ESPO replication}\label{sec:res-espo}
+
+\paragraph{Countdown and GSM8K.} Figure~\ref{fig:espo-cd-gsm} and Table~\ref{tab:espo-cd} show the zero-SFT ESPO runs. On Countdown, test accuracy rose from 5.9\% to 48.8\% (15 to 125 of 256 problems) in 500 steps, taking 6.8 GPU-hours on one RTX~5090 at a steady 26\,GB of VRAM. Training went through three phases:
+\begin{enumerate}
+  \item \textbf{Steps 0--50: learning to finish.} About 60\% of the base model's answers ran past 256 tokens without an \texttt{<answer>} tag. By the end, almost every answer was tagged, and this accounts for most of the first $+20$ points.
+  \item \textbf{Steps 50--400: slow arithmetic gains}, about $+3$ points per 100 steps.
+  \item \textbf{Steps 400--500: acceleration}, $+11.7$ points in 100 steps. Accuracy was still rising when the run ended, so it had not converged.
+\end{enumerate}
+Answers also became shorter: evaluation time fell from 44\,s to 16\,s. Optimisation was stable. The median per-token $k_2$ KL was 0.06, and the 5 transient spikes all recovered within one step. The PPO clip was active at only 1 of 500 steps, which suggests the learning rate could be raised. On GSM8K, ESPO improved accuracy from 66.0\% to 68.6\% in 250 steps, a modest gain consistent with the paper's finding that knowledge-bound tasks gain least.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/espo_countdown_gsm8k.png}
+\caption{ESPO on SDAR-1.7B without SFT. Left: Countdown test accuracy ($n=256$). Right: GSM8K test accuracy ($n=1{,}319$).}
+\label{fig:espo-cd-gsm}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\caption{ESPO on Countdown: test accuracy and mean reward (greedy decoding, $n=256$). One evaluation has a standard error of about $\pm3$ points near 50\%.}
+\label{tab:espo-cd}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lccccccccccc}
+\toprule
+Step & 0 & 50 & 100 & 150 & 200 & 250 & 300 & 350 & 400 & 450 & 500 \\
+\midrule
+Accuracy (\%) & 5.9 & 25.4 & 28.9 & 29.7 & 32.4 & 33.2 & 34.0 & 35.9 & 37.1 & 43.4 & \textbf{48.8} \\
+Reward & 0.093 & 0.313 & 0.358 & 0.366 & 0.392 & 0.399 & 0.405 & 0.422 & 0.434 & 0.490 & 0.539 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Sudoku and the need for a warm start.} Without SFT, ESPO could not get past the base model's grid-copying behaviour (Figure~\ref{fig:espo-sudoku}). Over 800 steps, empty-cell accuracy only moved from 21.7\% to a plateau of about 26.5\%, and the exact-solve rate stayed at 0.4\%. The 120-step SFT warm-up alone raised empty-cell accuracy to 66.4\% (27.4\% exact). A further 500 ESPO steps then added a small gain, to 68.2\% empty-cell and 30.4\% exact, in 4\,h\,38\,min.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/espo_sudoku_sft.png}
+\caption{ESPO on 4$\times$4 Sudoku with and without the cold-start SFT warm-up. Left: empty-cell accuracy. Right: exact-solve rate.}
+\label{fig:espo-sudoku}
+\end{figure}
+
+\subsection{CMPO results}
+
+\paragraph{Sudoku.} Starting from the same SFT warm start, CMPO improved empty-cell accuracy from 65.7\% to 83.4\% in 300 steps (Figure~\ref{fig:cmpo-sudoku}). ESPO gained 1.8 points in 500 steps; CMPO gained 17.7 points in 300. The final accuracy is also above the 71.7\% reported in the paper for Dream-7B with ESPO, although that model was evaluated with different generation lengths and prompts. The exact-solve rate was noisier. It peaked at 50.8\% after about 27 minutes and ended at about 41\% after about 41 minutes, compared with ESPO's 30.4\% after 278 minutes. A CMPO step took about 8.2\,s on an L4, of which the update itself was only about 0.33\,s; the rest was generation.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/cmpo_vs_espo_sudoku.png}
+\caption{CMPO versus ESPO on 4$\times$4 Sudoku, both starting from the SFT warm start. Left: empty-cell accuracy per RL step. Right: exact-solve rate against wall-clock training time.}
+\label{fig:cmpo-sudoku}
+\end{figure}
+
+\paragraph{Countdown and GSM8K.} CMPO was much weaker on these tasks (Figure~\ref{fig:cmpo-cd-gsm}). On Countdown without SFT, it improved accuracy from 10.2\% to a peak of 27.0\% at step 150 and then fell slightly to 25.0\%; ESPO reached 48.8\%. Started from the Countdown SFT warm start, CMPO collapsed from 28.5\% to 2.7\% within 50 steps. On GSM8K, CMPO jumped from 57.5\% to 66.8\% by step 100 ($+9.3$ points), then drifted down to 65.4\% by step 250. The size of the early jump probably reflects, at least partly, the lower starting point of this evaluation setup.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/cmpo_countdown_gsm8k.png}
+\caption{CMPO versus ESPO on Countdown (left) and GSM8K (right). Step-0 accuracies differ because the runs used different model variants and decoding settings.}
+\label{fig:cmpo-cd-gsm}
+\end{figure}
+
+\subsection{Summary and analysis}
+
+\begin{table}[H]
+\centering
+\small
+\caption{ESPO versus CMPO on SDAR-1.7B. Accuracies are start $\to$ end (peak noted where it differs). CMPO update time is the gradient step only, excluding generation.}
+\label{tab:summary}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llll}
+\toprule
+Task & ESPO & CMPO & CMPO update time / VRAM \\
+\midrule
+Sudoku (after SFT), empty-cell & $66.4\to68.2\%$ & $65.7\to\mathbf{83.4\%}$ & 0.33\,s \\
+Sudoku (after SFT), exact & $27.4\to30.4\%$ & $27.6\to41\%$ (peak $\mathbf{50.8\%}$) & \\
+Countdown (no SFT) & $5.9\to\mathbf{48.8\%}$ & $10.2\to25.0\%$ (peak 27.0\%) & 0.46\,s / $\sim$9\,GB \\
+Countdown (after SFT) & -- & $28.5\to2.7\%$ (collapse) & \\
+GSM8K (no SFT) & $66.0\to\mathbf{68.6\%}$ & $57.5\to65.4\%$ (peak 66.8\%) & 0.29\,s / $\sim$7\,GB \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:summary} summarises the comparison. CMPO is far cheaper per update and wins clearly on Sudoku, but ESPO is better and more stable on Countdown and GSM8K. We see three likely reasons why CMPO works on Sudoku and struggles elsewhere:
+\begin{itemize}
+  \item \textbf{Fixed versus shifting positions.} In Sudoku, each grid cell is always at the same token position, so the weighted cross-entropy across branches compares like with like. In free-form arithmetic and math, different branches write different expressions, so token positions shift and the per-position targets mix unrelated tokens.
+  \item \textbf{Dense versus sparse rewards.} Sudoku gives graded credit per cell, so most groups have a meaningful reward ranking. Countdown and GSM8K rewards are essentially $\{0,0.1,1\}$, so many groups are all wrong or differ only in formatting, and dividing by a small reward standard deviation turns these small differences into full-strength updates.
+  \item \textbf{Short versus long horizon.} A 4$\times$4 grid fits in about one 32-token block, so the masked tokens directly determine the reward. In a 256-token answer, CMPO trains only the masked tokens of one block while all later blocks are resampled, so much of the reward variation is caused by tokens that receive no gradient.
+\end{itemize}
+The positive-only weights add a sharpening drift towards low entropy. This is consistent with the late decline on Countdown and GSM8K and with the collapse from the SFT warm start, where the model is already sharp. Overall, local counterfactual branching suits structured tasks with dense rewards, while ESPO's full-sequence objective remains the safer choice for free-form, long-horizon reasoning.
+
+\subsection{Limitations}
+
+\begin{itemize}
+  \item Every result comes from a single seed with one evaluation per checkpoint, so differences of a few points are within noise (about $\pm3$ points on the 256-problem Countdown set).
+  \item ESPO and CMPO were run with different model variants, decoding settings and hyperparameters (for example, CMPO's learning rate is 10 times higher), and on different GPUs. Wall-clock comparisons are indicative, and absolute accuracies are not directly comparable across methods.
+  \item Our ESPO runs are not a replication of the paper's numbers: they use a 1.7B block-diffusion model, $\mu=2$ instead of 8, $M=1$ instead of 2 and shared masks, and evaluate only at generation length 256. We have not yet run ESPO without shared masks to measure the effect of that approximation.
+  \item The Countdown ESPO run had not converged after 500 steps, and the CMPO v3 objective has not been evaluated.
+\end{itemize}
+
 
 % Bibliography is embedded so the report builds with pdflatex alone (no BibTeX pass needed).
 % To add a reference, copy an existing \bibitem and cite it with \citep{key} / \citet{key}.
-\begin{thebibliography}{30}
+\begin{thebibliography}{34}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
   \providecommand{\doi}[1]{doi: #1}\else
   \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Abdolmaleki et~al.(2018)Abdolmaleki, Springenberg, Tassa, Munos,
+  Heess, and Riedmiller]{abdolmaleki2018mpo}
+Abbas Abdolmaleki, Jost~Tobias Springenberg, Yuval Tassa, R{\'e}mi Munos,
+  Nicolas Heess, and Martin Riedmiller.
+\newblock Maximum a posteriori policy optimisation.
+\newblock In \emph{International Conference on Learning Representations}, 2018.
 
 \bibitem[Arriola et~al.(2025)Arriola, Gokaslan, Chiu, Yang, Qi, Han, Sahoo, and
   Kuleshov]{arriola2025block}
@@ -225,6 +405,14 @@ Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz
   Christopher Hesse, and John Schulman.
 \newblock Training verifiers to solve math word problems.
 \newblock \emph{arXiv preprint arXiv:2110.14168}, 2021.
+
+\bibitem[Dong et~al.(2023)Dong, Xiong, Goyal, Zhang, Chow, Pan, Diao, Zhang,
+  Shum, and Zhang]{dong2023raft}
+Hanze Dong, Wei Xiong, Deepanshu Goyal, Yihan Zhang, Winnie Chow, Rui Pan,
+  Shizhe Diao, Jipeng Zhang, Kashun Shum, and Tong Zhang.
+\newblock {RAFT}: Reward ranked finetuning for generative foundation model
+  alignment.
+\newblock \emph{arXiv preprint arXiv:2304.06767}, 2023.
 
 \bibitem[Gong et~al.(2025)Gong, Zhang, Zheng, Gu, Jaitly, Kong, and
   Zhang]{gong2025diffucoder}
@@ -302,6 +490,12 @@ Jingyang Ou, Jiaqi Han, Minkai Xu, Shaoxuan Xu, Jianwen Xie, Stefano Ermon,
 \newblock Principled {RL} for diffusion {LLMs} emerges from a sequence-level
   perspective.
 \newblock \emph{arXiv preprint arXiv:2512.03759}, 2025.
+
+\bibitem[Peng et~al.(2019)Peng, Kumar, Zhang, and Levine]{peng2019awr}
+Xue~Bin Peng, Aviral Kumar, Grace Zhang, and Sergey Levine.
+\newblock Advantage-weighted regression: Simple and scalable off-policy
+  reinforcement learning.
+\newblock \emph{arXiv preprint arXiv:1910.00177}, 2019.
 
 \bibitem[Sahoo et~al.(2024)Sahoo, Arriola, Schiff, Gokaslan, Marroquin, Chiu,
   Rush, and Kuleshov]{sahoo2024mdlm}
