@@ -458,17 +458,17 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{frame}
 
 % Slide 16 - Project Extensions Overview ((g) Extensions Done as Part of the Project)
-\begin{frame}{Project Extensions Overview}
-\framesubtitle{(g) Extensions Done as Part of the Project}
-\footnotesize
-\begin{itemize}
-    \setlength{\itemsep}{3pt}
-    \item \textbf{Block-Diffusion ESPO Implementation:} Ported ESPO to semi-autoregressive block diffusion (\texttt{SDAR-1.7B-Chat}, $B \in \{4, 32\}$) with exact block-causal ELBO masks, LoRA ($r{=}64$), and zero-copy \texttt{disable\_adapter()} reference policy.
-    \item \textbf{Cold-Start SFT Warm-Start for 1.7B Sudoku:} Diagnosed base 1.7B's 1-shot grid-copying floor ($0.4\%$ exact) and added a 120-step SFT warm-start ($21.7\% \to 66.4\%$) to unlock RL exploration.
-    \item \textbf{Novel Single-Pass RL Algorithm (CMPO):} Designed \emph{Counterfactual Mask-Branching Policy Optimization} to replace ESPO's $P \times G \times K$ ELBO passes with 1 forward pass per active prompt ($\sim 0.3\text{--}0.6\,\text{s/update}$, $7\text{--}10\,\text{GB}$ VRAM).
-    \item \textbf{Cross-Benchmark Regime Analysis:} Evaluated ESPO vs.\ CMPO across Sudoku, Countdown, and GSM8K to identify when local counterfactual branching excels vs.\ full-sequence ESPO.
-\end{itemize}
-\end{frame}
+% \begin{frame}{Project Extensions Overview}
+% \framesubtitle{(g) Extensions Done as Part of the Project}
+% \footnotesize
+% \begin{itemize}
+%     \setlength{\itemsep}{3pt}
+%     \item \textbf{Block-Diffusion ESPO Implementation:} Ported ESPO to semi-autoregressive block diffusion (\texttt{SDAR-1.7B-Chat}, $B \in \{4, 32\}$) with exact block-causal ELBO masks, LoRA ($r{=}64$), and zero-copy \texttt{disable\_adapter()} reference policy.
+%     \item \textbf{Cold-Start SFT Warm-Start for 1.7B Sudoku:} Diagnosed base 1.7B's 1-shot grid-copying floor ($0.4\%$ exact) and added a 120-step SFT warm-start ($21.7\% \to 66.4\%$) to unlock RL exploration.
+%     \item \textbf{Novel Single-Pass RL Algorithm (CMPO):} Designed \emph{Counterfactual Mask-Branching Policy Optimization} to replace ESPO's $P \times G \times K$ ELBO passes with 1 forward pass per active prompt ($\sim 0.3\text{--}0.6\,\text{s/update}$, $7\text{--}10\,\text{GB}$ VRAM).
+%     \item \textbf{Cross-Benchmark Regime Analysis:} Evaluated ESPO vs.\ CMPO across Sudoku, Countdown, and GSM8K to identify when local counterfactual branching excels vs.\ full-sequence ESPO.
+% \end{itemize}
+% \end{frame}
 
 % Slide 17 - Introducing CMPO ((h) New Results and Algorithms)
 \begin{frame}[shrink=5]{CMPO: Counterfactual Mask-Branching Policy Optimization}
