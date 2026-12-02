@@ -557,6 +557,107 @@ $k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi
 \end{center}
 \end{frame}
 
+% Slide 15a/15b - ESPO Replication: qualitative outputs ((f) Experiments --- Reproduction)
+\definecolor{badWrongBg}{HTML}{FFF1DC}
+\definecolor{badWrongFg}{HTML}{B8650A}
+\definecolor{badPassBg}{HTML}{E3F4E6}
+\definecolor{badPassFg}{HTML}{1E7B34}
+\newcommand{\badgeBad}[1]{{\setlength{\fboxsep}{1.5pt}\colorbox{badWrongBg}{\textcolor{badWrongFg}{\textbf{\textsc{#1}}}}}}
+\newcommand{\badgeGood}[1]{{\setlength{\fboxsep}{1.5pt}\colorbox{badPassBg}{\textcolor{badPassFg}{\textbf{\textsc{#1}}}}}}
+
+\begin{frame}[shrink=4]{ESPO Replication: Generated Outputs (Countdown)}
+\framesubtitle{(f) Experiments --- Reproduction}
+\scriptsize
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}p{0.12\linewidth}|p{0.50\linewidth}|p{0.32\linewidth}@{}}
+\hline
+\textbf{Problem} & \textbf{Before: Base \texttt{SDAR-1.7B-Chat}} & \textbf{After: ESPO (\texttt{step\_500})} \\
+\hline
+\textbf{Nums:} [69, 33, 59] \newline \textbf{Target:} 95
+&
+\badgeBad{Wrong (r=0.1)}\; \textbf{Ans:} \texttt{69 + 33 + 59 - 69}
+\par\vspace{2pt}
+{\tiny\ttfamily\raggedright
+<reasoning>\\
+To create the arithmetic expression that evaluates to 95 using the numbers [69, 33, 59], we need to consider the operations that can be used: addition, subtraction, multiplication, and division. We aim to use each number exactly once and ensure the expression equals 95.\\
+Let's start by considering the sum of the numbers, which is 69 + 33 + 59 = 161. We need to adjust this sum to reach 95. One way to do this is to subtract a number from the sum. Since we need to use each number exactly once, we can subtract 69 from the sum, leaving us with 69 + 33 + 59 - 69 = 95.\\
+Now, let's construct the expression:\\
+69 + 33 + 59 - 69\\
+This expression uses each number exactly once and evaluates to 95.\\
+<answer>\\
+69 + 33 + 59 - 69\\
+</answer>\par}
+&
+\badgeGood{Pass (r=1.0)}\par \textbf{Ans:} \texttt{69 + 59 - 33}
+\par\vspace{2pt}
+{\tiny\ttfamily\raggedright
+<reasoning>\\
+To create an arithmetic expression that evaluates to exactly 95 using the numbers [69, 33, 59], we can use the operations +, -, *, and / as needed. We need to use all numbers from the list and each number must be used exactly once.\\
+</reasoning>\\
+<answer>\\
+69 + 59 - 33\\
+</answer>\par}
+\\
+\hline
+\end{tabular}
+\end{frame}
+
+\begin{frame}{ESPO Replication: Generated Outputs (4$\times$4 Sudoku)}
+\framesubtitle{(f) Experiments --- Reproduction}
+\scriptsize
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}p{0.22\linewidth}|p{0.36\linewidth}|p{0.36\linewidth}@{}}
+\hline
+\textbf{Problem} & \textbf{Before: Base \texttt{SDAR-1.7B-Chat}} & \textbf{After: ESPO (\texttt{step\_500})} \\
+\hline
+\textbf{Puzzle:}
+\par{\ttfamily\raggedright
+.\ 3 .\ .\\
+4 1 .\ .\\
+1 .\ 2 .\\
+.\ 2 1 .\par}
+\vspace{2pt}
+\textbf{Gold:} \texttt{2341413214233214}
+\par{\ttfamily\raggedright
+2 3 4 1\\
+4 1 3 2\\
+1 4 2 3\\
+3 2 1 4\par}
+&
+\badgeBad{Partial (r=0.67)}\par
+\textbf{Ans:} \texttt{2314413214233241}
+\par\vspace{2pt}
+{\ttfamily\raggedright
+<reasoning>\\
+2 3 | \textcolor{badWrongFg}{\textbf{1 4}}\\
+4 1 | 3 2\\
+-{}-+-{}-\\
+1 4 | 2 3\\
+3 2 | \textcolor{badWrongFg}{\textbf{4 1}}\\
+</reasoning>\\
+<answer>\\
+2314413214233241\\
+</answer>\par}
+&
+\badgeGood{Exact (r=1.00)}\par
+\textbf{Ans:} \texttt{2341413214233214}
+\par\vspace{2pt}
+{\ttfamily\raggedright
+<reasoning>\\
+2 3 | 4 1\\
+4 1 | 3 2\\
+-{}-+-{}-\\
+1 4 | 2 3\\
+3 2 | 1 4\\
+</reasoning>\\
+<answer>\\
+2341413214233214\\
+</answer>\par}
+\\
+\hline
+\end{tabular}
+\end{frame}
+
 % Slide 16 - Project Extensions Overview ((g) Extensions Done as Part of the Project)
 % \begin{frame}{Project Extensions Overview}
 % \framesubtitle{(g) Extensions Done as Part of the Project}
