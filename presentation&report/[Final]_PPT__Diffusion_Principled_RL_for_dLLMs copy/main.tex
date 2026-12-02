@@ -276,24 +276,7 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{tikzpicture}
 \end{frame}
 
-% Slide 4 - Iterative Denoising in Masked dLLMs ((a) Problem Statement & Motivation)
-\begin{frame}{Iterative Denoising in Masked dLLMs}
-\framesubtitle{(a) Problem Statement \& Motivation}
-    \begin{figure}
-        \centering
-        \includegraphics[width=0.54\linewidth]{LLaDA_sampling.png}
-        \caption{Sampling in LLaDA\textsuperscript{1}}
-        \label{fig:sampling_LLaDA}
-    \end{figure}
-
-    \vfill
-
-    \begin{flushleft}
-        \tiny \textsuperscript{1} S. Nie et al., ``Large Language Diffusion Models,'' arXiv:2502.09992, 2025.
-    \end{flushleft}
-\end{frame}
-
-% Slide 5 - Forward Diffusion Process ((a) Problem Statement & Motivation --- dLLM Preliminaries)
+% Slide 4 - Forward Diffusion Process ((a) Problem Statement & Motivation --- dLLM Preliminaries)
 \begin{frame}[shrink=10]{Forward Process: Discrete Masking}
 \framesubtitle{(a) Problem Statement \& Motivation --- dLLM Preliminaries}
 \begin{itemize}
@@ -314,6 +297,25 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
     \item \textbf{Closed-Form Simulation:} Any state $y_t$ can be sampled in $O(1)$ directly from clean data $y$, enabling parallel single-pass corruption during training.
 \end{itemize}
 \end{frame}
+
+% Slide 5 - Iterative Denoising in Masked dLLMs ((a) Problem Statement & Motivation)
+\begin{frame}{Iterative Denoising in Masked dLLMs}
+\framesubtitle{(a) Problem Statement \& Motivation}
+    \begin{figure}
+        \centering
+        \includegraphics[width=0.54\linewidth]{LLaDA_sampling.png}
+        \caption{Sampling in LLaDA\textsuperscript{1}}
+        \label{fig:sampling_LLaDA}
+    \end{figure}
+
+    \vfill
+
+    \begin{flushleft}
+        \tiny \textsuperscript{1} S. Nie et al., ``Large Language Diffusion Models,'' arXiv:2502.09992, 2025.
+    \end{flushleft}
+\end{frame}
+
+
 
 % Slide 6 - Training dLLMs: The ELBO Objective ((a) Problem Statement & Motivation --- dLLM Preliminaries)
 \begin{frame}{Training dLLMs: The ELBO Objective}
@@ -381,19 +383,26 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 
 \end{frame}
 
-% Slide 9 - RLVR Problem Formulation for dLLMs ((c) Problem Formulation)
-\begin{frame}{Problem Formulation: RLVR for Masked dLLMs}
+% Slide 9 - Problem Formulation ((c) Problem Formulation)
+\begin{frame}{Problem Formulation: Why Vanilla GRPO Fails on dLLMs}
 \framesubtitle{(c) Problem Formulation}
 \small
+% \textbf{Goal:} Fine-tune a dLLM $\pi_\theta(y \mid x)$ on verifiable rewards $r(x, y)$:
+% \vspace{-0.15cm}
+% \begin{equation*}
+%     \max_{\theta}\; \mathbb{E}_{x,\, y \sim \pi_\theta(\cdot \mid x)}\big[r(x, y)\big] - \beta\,\mathbb{KL}\!\left(\pi_\theta \,\|\, \pi_{\text{ref}}\right)
+% \end{equation*}
+% \vspace{-0.25cm}
+
+\textbf{The Problem: GRPO cannot be applied directly to dLLMs:}
 \begin{itemize}
-    \setlength{\itemsep}{4pt}
-    \item \textbf{KL-Regularized RLVR Objective:} Given prompt $x \sim \mathcal{D}$, masked dLLM policy $\pi_\theta(y \mid x)$, frozen reference $\pi_{\text{ref}}$, and verifiable reward $r(x, y) \in [0, 1]$:
-    \begin{equation*}
-        \max_{\theta}\; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot \mid x)} \big[ r(x, y) \big] - \beta \, \mathbb{KL}\!\left(\pi_\theta(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x)\right)
-    \end{equation*}
-    \item \textbf{Variational Sequence Surrogate:} Because exact $\log \pi_\theta(y \mid x)$ is intractable, optimize using the low-variance sequence-level ELBO $\mathcal{L}'_\theta(y \mid x) \le \log \pi_\theta(y \mid x)$ as a holistic sequence score.
-    \item \textbf{Critic-Free Credit Assignment:} Sample a group of $G$ rollouts $\{y^{(1)}, \dots, y^{(G)}\}$ per prompt and score each with group-relative advantage $\hat{A}^{(i)}$, avoiding a learned value network.
+    \setlength{\itemsep}{5pt}
+    \item \textbf{No per-token ratio $\rho_k$:} GRPO relies on causal conditionals $\pi_\theta(y^k \mid x, y^{<k})$. dLLMs unmask tokens in parallel in arbitrary order, so token-level ratios do not exist.
+    \item \textbf{Intractable likelihood $\pi_\theta(y \mid x)$:} Computing exact sequence probability requires summing over all denoising paths, blocking both the importance ratio and $\mathbb{KL}(\pi_\theta \,\|\, \pi_{\text{ref}})$.
 \end{itemize}
+
+\vspace{0.15cm}
+\textbf{Core Question:} \emph{How do we perform stable, principled RL on dLLMs using only their tractable sequence ELBO?}
 \end{frame}
 
 % Slide 9 - ESPO: Sequence-Level Policy Optimization ((d) Algorithm)
@@ -567,7 +576,7 @@ $k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi
 \small
 \begin{itemize}
     \item \textbf{Motivation:} ESPO runs expensive multi-pass ELBO evaluations across all $P \times G$ rollouts ($\sim 21\text{--}90\,\text{s}$ per update).
-    \item \textbf{Counterfactual Mask-Branching:} Generate $1$ base rollout per prompt, mask $\sim 12$ uncertain tokens into one shared state $z$, and sample $G$ counterfactual branches from $z$.
+    \item \textbf{Counterfactual Mask-Branching:} Generate $1$ base rollout per prompt, mask uncertain (low confidence score) tokens into one shared state $z$, and sample $G$ counterfactual branches from $z$.
     \item \textbf{Single-Pass Gibbs Objective + Exact Vocabulary KL:}
     \begin{equation*}
     \begin{aligned}
