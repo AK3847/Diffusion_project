@@ -272,6 +272,32 @@ The whole ``diffusion'' machinery reduces to one learned function: \emph{look at
 %----------------------------------------------------------------------
 \section{Training: deriving the ELBO}\label{sec:training}
 
+\subsection*{What the ELBO measures, before any maths}
+
+\paragraph{The number we want: $\log\pi_\theta(y\mid x)$.} This is ``how likely is the model to produce answer $y$ for prompt $x$'', on a log scale. The log has two practical reasons behind it. First, the probability of a whole sequence is a product of many per-token probabilities, which quickly becomes tiny ($0.9^{256}\approx2\times10^{-12}$); the log turns the product into a sum of manageable numbers. Second, everything we do with likelihoods works on the log: maximum-likelihood training minimizes $-\log\pi$ (the cross-entropy), and policy gradients use $\nabla\log\pi$. To read the numbers: $\log1=0$ means ``certain'', $\log\tfrac12\approx-0.69$ means ``a coin flip'', and more negative means less likely.
+
+\paragraph{What an AR model gives you.} One forward pass returns, at each position $k$, the probability of the actual next token $y^k$. Add up their logs and you have $\log\pi_\theta(y\mid x)$ exactly (Eq.~\eqref{eq:ar}).
+
+\paragraph{What a dLLM gives you.} The network never outputs a probability for a whole sequence. It only answers \emph{fill-in-the-blank} questions: ``given these visible tokens, what is the distribution at this masked slot?'' The one quantity we can read off is
+\[
+\log p_\theta(y^i\mid y_t,x)\;=\;\text{log of the probability the network gives the \emph{correct} token at masked slot $i$},
+\]
+which is exactly minus the cross-entropy at that slot. Every likelihood-like quantity for a dLLM has to be built from these blocks.
+
+\paragraph{How the ELBO assembles them.} Take the answer $y$, hide part of it, ask the network to fill every hidden slot, and add up the log-probabilities it gives the correct tokens. Re-weight by how much was hidden, and average over all amounts of hiding, from one token to all of them. In words:
+\begin{center}
+\emph{ELBO = how well, on average, the model can reconstruct $y$ from partial versions of itself.}
+\end{center}
+An answer the model ``believes in'' is easy to reconstruct from any partial view (log-probs near 0, ELBO near 0). An answer it finds unlikely gets low probabilities on the hidden slots (very negative ELBO).
+
+\paragraph{Why this is a likelihood and not just a reconstruction score.} Suppose the model wrote $y$ one token at a time in some order, say slot 3, then slot 1, then slot 2. By the chain rule, the log-probability of that path is a sum of fill-in-the-blank terms: $\log p(y^3\mid\M\M\M)+\log p(y^1\mid\M\M y^3)+\log p(y^2\mid y^1\M y^3)$. Each term is one of the building blocks above, with some slots revealed and the rest masked. The ELBO turns out to be \emph{exactly} the average of this path log-probability over all $L!$ writing orders (proved in Part~II). One random mask in the ELBO is a snapshot of one step of one random order, and the weight $L/l$ is what turns ``sum over the $l$ hidden slots'' into ``one step''.
+
+\paragraph{Why it is a lower bound, not an equality.} The model's actual probability of $y$ averages the \emph{probabilities} over orders; the ELBO averages their \emph{logs}. Because $\log$ is concave, the average of logs is at most the log of the average (Jensen). The two are equal when every order gives $y$ the same probability, and the gap grows with how much the orders disagree. The worked example at the end of this section is a case with zero gap; Section~\ref{sec:gap-example} has a case with a gap.
+
+\begin{intuition}
+An AR model scores an answer by reading it left to right once. A dLLM can't, because it has no single reading order. The ELBO scores the answer by reading it in random orders, using only ``fill in this blank'' predictions, and averaging the log-probabilities. The rest of this section derives the same formula from the diffusion process.
+\end{intuition}
+
 \subsection*{From the diffusion bound to a weighted cross-entropy}
 The standard diffusion ELBO says: $\log\pi_\theta(y\mid x)$ is at least minus the sum, over all reverse steps, of the KL divergence between the \emph{true} reverse step (with $y$ known) and the \emph{model's} reverse step. Let's compute one of those KLs for a step $t\to s$ and one masked position $i$. Both distributions put mass $s/t$ on ``stay masked''. The true step puts the remaining $(t-s)/t$ on the single token $y^i$; the model spreads it as $(t-s)/t\cdot p_\theta(\cdot\mid y_t,x)$. So
 \[
@@ -323,12 +349,30 @@ New \M & second slot: York 1 \\
 \bottomrule
 \end{tabular}
 \end{center}
-Compute $\elbo'$ for $y=$ ``New York'' with Eq.~\eqref{eq:elbo-discrete}:
+\paragraph{Where the log-probabilities come from.} Every number below is read off this table. Mask some slots of $y=$ ``New York'', look up what the predictor says at each masked slot, and take the log of the probability it gives the \emph{correct} token there. A certain prediction gives $\log1=0$ (no penalty); a 50/50 guess gives $\log\tfrac12\approx-0.69$. Visible slots contribute nothing, because the sum in Eq.~\eqref{eq:elbo-discrete} only runs over masked slots.
+
+\paragraph{Computing $\elbo'$ with Eq.~\eqref{eq:elbo-discrete}.} The mask count $l$ is 1 or 2, each with probability $\tfrac12$.
 \begin{itemize}
-  \item $l=1$ (probability $\tfrac12$): one slot masked, the other visible. The prediction is certain, so $\log p=0$. Contribution: 0.
-  \item $l=2$ (probability $\tfrac12$): both masked, weight $L/l=1$: $\log\tfrac12+\log\tfrac12=-2\log2$.
+  \item $l=1$: one slot is masked, chosen at random.
+  \begin{itemize}
+    \item Mask slot 2: input ``New \M''. The predictor gives York probability 1: $\log1=0$.
+    \item Mask slot 1: input ``\M\ York''. The predictor gives New probability 1: $\log1=0$.
+  \end{itemize}
+  Either way the sum is 0, and the weight $L/l=2$ doesn't change that. Contribution: $\tfrac12\cdot2\cdot0=0$.
+  \item $l=2$: input ``\M\ \M''. The predictor gives New $\tfrac12$ at slot 1 and York $\tfrac12$ at slot 2, so the sum is $\log\tfrac12+\log\tfrac12=-2\log2$. The weight is $L/l=1$. Contribution: $\tfrac12\cdot1\cdot(-2\log2)=-\log2$.
 \end{itemize}
-So $\elbo'=\tfrac12\cdot0+\tfrac12\cdot(-2\log2)=-\log2=\log\tfrac12$, which is \emph{exactly} the true log-probability. The bound is tight here because every order of writing the answer gives the same probability $\tfrac12$. The gap appears only when different orders disagree, which happens when the network's conditionals are not perfectly consistent with one joint distribution (Part~II). The same example reappears in Section~\ref{sec:parallel} to show what goes wrong in sampling.
+So $\elbo'=0+(-\log2)=\log\tfrac12\approx-0.69$.
+
+\paragraph{The true log-probability.} The data says ``New York'' half the time, so a perfect model has $\pi(\text{New York})=\tfrac12$ and $\log\pi=\log\tfrac12$. The ELBO equals it \emph{exactly}.
+
+\paragraph{The same number, read as writing orders.} There are two ways to write the answer one token at a time:
+\begin{itemize}
+  \item New first: $p(\text{New}\mid\M\,\M)\cdot p(\text{York}\mid\text{New}\,\M)=\tfrac12\cdot1$, so $\log=\log\tfrac12$.
+  \item York first: $p(\text{York}\mid\M\,\M)\cdot p(\text{New}\mid\M\,\text{York})=\tfrac12\cdot1$, so $\log=\log\tfrac12$.
+\end{itemize}
+The average over the two orders is $\log\tfrac12$, the same as $\elbo'$. The pieces line up term by term. The $l=2$ contribution ($-\log2$) is the first step of a random order: both slots are hidden and one of them is predicted, at a cost of $\log\tfrac12$. The $l=1$ contribution (0) is the second step: one slot is hidden and it is predicted with certainty. This is the ``average over orders'' reading that Part~II proves in general.
+
+The bound is tight here because every order of writing the answer gives the same probability $\tfrac12$. The gap appears only when different orders disagree, which happens when the network's conditionals are not perfectly consistent with one joint distribution (Part~II). The same example reappears in Section~\ref{sec:parallel} to show what goes wrong in sampling.
 
 %----------------------------------------------------------------------
 \section{The network: LLaDA-8B}\label{sec:network}
