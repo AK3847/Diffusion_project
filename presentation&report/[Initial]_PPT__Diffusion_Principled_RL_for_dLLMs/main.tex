@@ -534,16 +534,16 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{frame}
 
 % Slide 21 - Hypothesis: Why CMPO Worked on Sudoku & Failed Elsewhere ((i) New Experimental Results)
-\begin{frame}[shrink=5]{Why CMPO Excelled on Sudoku \& Struggled Elsewhere}
-\framesubtitle{(i) New Experimental Results}
-\small
-\begin{itemize}
-    \item \textbf{Fixed Position vs.\ Variable Alignment:} In Sudoku, grid cell $(r,c)$ sits at a fixed token index, so cross-branch weighting aligns cleanly; in free-form math, different expressions shift token positions and blur syntax.
-    \item \textbf{Dense vs.\ Sparse Rewards:} Sudoku gives dense fractional credit ($[0,1]$ per cell); Countdown/GSM8K give sparse $\{0, 0.1, 1\}$ rewards, so $\hat{A}/\operatorname{std}(r)$ amplifies noisy updates on all-wrong groups.
-    \item \textbf{Short Single-Block Horizon vs.\ Multi-Block Drift:} A 4$\times$4 grid spans $\sim 1$ block ($32$ tokens), giving direct credit to every edit; 256-token math only trains the forked block while downstream tokens regenerate.
-    \item \textbf{Takeaway:} Local counterfactual branching excels on structured, dense-reward tasks; free-form long-horizon search favors full-sequence ESPO.
-\end{itemize}
-\end{frame}
+% \begin{frame}[shrink=5]{Why CMPO Excelled on Sudoku \& Struggled Elsewhere}
+% \framesubtitle{(i) New Experimental Results}
+% \small
+% \begin{itemize}
+%     \item \textbf{Fixed Position vs.\ Variable Alignment:} In Sudoku, grid cell $(r,c)$ sits at a fixed token index, so cross-branch weighting aligns cleanly; in free-form math, different expressions shift token positions and blur syntax.
+%     \item \textbf{Dense vs.\ Sparse Rewards:} Sudoku gives dense fractional credit ($[0,1]$ per cell); Countdown/GSM8K give sparse $\{0, 0.1, 1\}$ rewards, so $\hat{A}/\operatorname{std}(r)$ amplifies noisy updates on all-wrong groups.
+%     \item \textbf{Short Single-Block Horizon vs.\ Multi-Block Drift:} A 4$\times$4 grid spans $\sim 1$ block ($32$ tokens), giving direct credit to every edit; 256-token math only trains the forked block while downstream tokens regenerate.
+%     \item \textbf{Takeaway:} Local counterfactual branching excels on structured, dense-reward tasks; free-form long-horizon search favors full-sequence ESPO.
+% \end{itemize}
+% \end{frame}
 
 % Slide 22 - Summary Table ((i) New Experimental Results)
 \begin{frame}{Summary: ESPO vs.\ CMPO Across Benchmarks}
