@@ -549,7 +549,7 @@ $k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi
 \small
 \begin{itemize}
     \item \textbf{Zero-SFT Floor:} Base 1.7B copies the 1-shot grid ($0.4\%$ exact solve); 800 ESPO steps plateau at $26.5\%$ empty-cell.
-    \item \textbf{Cold-Start SFT + ESPO:} 120 SFT steps lift empty-cell to $66.4\%$; 500 ESPO steps add $+1.8\%$ ($68.2\%$ / $30.4\%$ exact in $4\text{h}\,38\text{m}$).
+    \item \textbf{Cold-Start SFT + ESPO:} 120 SFT steps lift empty-cell to $66.4\%$; 500 ESPO steps add $+1.8\%$ ($66.4\%$ / $27.4\% \to 68.2\%$ / $30.4\%$ exact in $4\text{h}\,38\text{m}$).
 \end{itemize}
 \vspace{0.1cm}
 \begin{center}
@@ -600,7 +600,7 @@ $k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi
     \item \textbf{Base Rollout:} Sample $1$ base completion $y_p^{\text{base}}$ per prompt $x_p$ with per-token confidences $c_{p,i}$ \emph{(vs.\ ESPO generating $G$ full rollouts from scratch)}.
     \item \textbf{Mask \& Fork:} Pick one active block $b^*$ and mask $15\text{--}65\%$ of its tokens into $M_p$ ($70\%$ lowest-$c_{p,i}$, $30\%$ random) to form shared state $z_p$ \emph{(targeting uncertain decisions rather than random full-sequence masks)}.
     \item \textbf{Counterfactual Branching:} Denoise $G$ branches $\{y_p^{(g)}\}_{g=1}^G$ from the \emph{same} $z_p$ \emph{(comparing alternatives from identical context for cleaner credit assignment)}.
-    \item \textbf{Score \& Filter:} Score branches with the task verifier ($r_{p,g}$) and drop zero-variance prompts, keeping $P_{\text{act}} \le P$ active prompts \emph{(no wasted updates when all branches tie)}.
+    \item \textbf{Score \& Filter:} Score branches with the task verifier ($r_{p,g}$) and drop zero-variance prompts, keeping $P_{\text{act}} \le P$ active prompts \emph{(no wasted updates when all branches tie - taken from DAPO)}.
     \item \textbf{Single-Pass Update:} Evaluate $\pi_\theta(\cdot\mid z_p)$ and frozen $\pi_{\text{ref}}(\cdot\mid z_p)$ \textbf{once} per active prompt, weight branch log-probs by $w_{p,g}=\operatorname{softmax}(\hat{A}_{p,g}/\tau)$ plus exact $\mathbb{KL}_{\text{vocab}}$ \emph{(replacing ESPO's $P \times G \times K$ Monte Carlo ELBO passes with $P_{\text{act}}$ passes)}.
 \end{enumerate}
 \end{frame}
@@ -640,8 +640,8 @@ $k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi
 \begin{itemize}
     \item \textbf{Fixed Position vs.\ Variable Alignment:} In Sudoku, grid cell $(r,c)$ sits at a fixed token index, so cross-branch weighting aligns cleanly; in free-form math, different expressions shift token positions and blur syntax.
     \item \textbf{Dense vs.\ Sparse Rewards:} Sudoku gives dense fractional credit ($[0,1]$ per cell); Countdown/GSM8K give sparse $\{0, 0.1, 1\}$ rewards, so $\hat{A}/\operatorname{std}(r)$ amplifies noisy updates on all-wrong groups.
-    \item \textbf{Short Single-Block Horizon vs.\ Multi-Block Drift:} A 4$\times$4 grid spans $\sim 1$ block ($32$ tokens), giving direct credit to every edit; 256-token math only trains the forked block while downstream tokens regenerate.
-    \item \textbf{Takeaway:} Local counterfactual branching excels on structured, dense-reward tasks; free-form long-horizon search favors full-sequence ESPO.
+    % \item \textbf{Short Single-Block Horizon vs.\ Multi-Block Drift:} A 4$\times$4 grid spans $\sim 1$ block ($32$ tokens), giving direct credit to every edit; 256-token math only trains the forked block while downstream tokens regenerate.
+    % \item \textbf{Takeaway:} Local counterfactual branching excels on structured, dense-reward tasks; free-form long-horizon search favors full-sequence ESPO.
 \end{itemize}
 \end{frame}
 
@@ -653,11 +653,11 @@ $k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi
 \renewcommand{\arraystretch}{1.35}
 \begin{tabular}{@{}lccc@{}}
 \hline
-\textbf{Benchmark (\texttt{SDAR-1.7B})} & \textbf{ESPO Accuracy} & \textbf{CMPO Accuracy} & \textbf{CMPO Speed / VRAM} \\
+\textbf{Benchmark (\texttt{SDAR-1.7B})} & \textbf{ESPO Accuracy} & \textbf{CMPO Accuracy}  \\
 \hline
-4$\times$4 Sudoku (SFT $\to$ RL) & $66.4\% \to 68.2\%$ ($30.4\%$ exact) & $\mathbf{65.7\% \to 83.4\%}$ ($\mathbf{50.8\%}$ exact) & $0.33\,\text{s}$ ($\sim 7\times$ faster) \\
-Countdown ($n{=}256$) & $5.9\% \to \mathbf{48.8\%}$ & $10.2\% \to 27.0\%$ (SFT: $2.7\%$) & $0.46\,\text{s}$ ($\sim 9\,\text{GB}$ VRAM) \\
-GSM8K ($n{=}1{,}319$) & $66.0\% \to \mathbf{68.6\%}$ & $57.5\% \to 66.8\% \to 65.4\%$ & $0.29\,\text{s}$ ($\sim 7\,\text{GB}$ VRAM) \\
+4$\times$4 Sudoku (SFT $\to$ RL) & $66.4\% \to 68.2\%$ ($30.4\%$ exact) & $\mathbf{65.7\% \to 83.4\%}$ ($\mathbf{50.8\%}$ exact)  \\
+Countdown ($n{=}256$) & $5.9\% \to \mathbf{48.8\%}$ & $10.2\% \to 27.0\%$ (SFT: $2.7\%$)  \\
+GSM8K ($n{=}1{,}319$) & $66.0\% \to \mathbf{68.6\%}$ & $57.5\% \to 66.8\% \to 65.4\%$  \\
 \hline
 \end{tabular}%
 }
