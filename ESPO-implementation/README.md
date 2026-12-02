@@ -17,6 +17,33 @@ Clean, minimal, pure-PyTorch implementation of **ESPO: ELBO-based Sequence-level
 | `evaluate.py` | CLI for evaluating base or ESPO-tuned checkpoints across sequence lengths |
 | `tests/test_espo.py` | Unit tests for forward masking, coupled ELBO edge cases, KL estimators, loss, and task verifiers |
 
+## Published Checkpoints (Hugging Face)
+
+Base backbone: [`JetLM/SDAR-1.7B-Chat`](https://huggingface.co/JetLM/SDAR-1.7B-Chat) (LoRA adapters, $r=64, \alpha=64$).
+
+### 4x4 Sudoku (Empty-Cell Reward)
+
+| Method | Result | Hugging Face Repo |
+| :--- | :--- | :--- |
+| SFT Warmstart + CMPO | `65.7% -> 83.4%` | [`ZappY-AI/sdar-1.7b-cmpo-sudoku`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-sudoku) |
+| SFT Warmstart + ESPO | `66.4% -> 68.2%` | [`ZappY-AI/sdar-1.7b-espo-sudoku-sft`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-sudoku-sft) |
+| ESPO (Zero-SFT) | `21.7% -> 26.5%` | [`ZappY-AI/sdar-1.7b-espo-sudoku`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-sudoku) |
+| CMPO (Zero-SFT) | `21.3% -> 24.0%` | [`ZappY-AI/sdar-1.7b-cmpo-sudoku-zerosft`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-sudoku-zerosft) |
+
+### Countdown
+
+| Method | Result | Hugging Face Repo |
+| :--- | :--- | :--- |
+| ESPO (Zero-SFT) | `5.9% -> 48.8%` | `TODO` |
+| CMPO (Zero-SFT) | `10.2% -> 25.0%` | [`ZappY-AI/sdar-1.7b-cmpo-countdown`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-countdown) |
+
+### GSM8K
+
+| Method | Result | Hugging Face Repo |
+| :--- | :--- | :--- |
+| ESPO | `66.0% -> 68.6%` | [`ZappY-AI/sdar-1.7b-espo-gsm8k`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-gsm8k) |
+| CMPO | `57.5% -> 65.4%` | — |
+
 ## Hardware & Model Selection
 
 - **Detected machine**: NVIDIA GeForce RTX 5060 Ti (**16 GB VRAM**, Blackwell `sm_120`), **32 GB RAM**, Windows.
