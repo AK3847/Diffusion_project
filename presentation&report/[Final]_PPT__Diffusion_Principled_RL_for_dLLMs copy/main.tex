@@ -466,6 +466,48 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
 \end{center}
 \end{frame}
 
+% Slide 13a - KL Estimator Ablation: formulas + rewards ((f) Experiments --- Paper Ablation)
+\begin{frame}{Ablation: Which KL Estimator? ($k_1$ vs.\ $k_2$ vs.\ $k_3$)}
+\framesubtitle{(f) Experiments --- Paper Ablation}
+\footnotesize
+ELBO gap $\Delta = \mathcal{L}_\theta(y \mid x) - \mathcal{L}_{\text{ref}}(y \mid x) \approx \log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$, with $y \sim \pi_\theta$:
+\vspace{0.1cm}
+\begin{center}
+\scriptsize
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}l l l@{}}
+\hline
+\textbf{Estimator} & \textbf{Formula} & \textbf{Behaviour} \\
+\hline
+$k_1$ (naive) & $\Delta$ & $\mathbb{E}[\nabla k_1]=0$: no restoring force $\Rightarrow$ \textbf{collapse} \\
+$k_3$ (GRPO default) & $e^{-\Delta} - 1 + \Delta$ & exp of noisy $O(L)$ gap $\Rightarrow$ \textbf{gradient spikes} \\
+$k_2$ (\textbf{ESPO}) & $\tfrac{1}{2}\Delta^2$ & unbiased $\nabla\mathbb{KL}(\pi_\theta\|\pi_{\text{ref}})$, no exp $\Rightarrow$ \textbf{stable} \\
+\hline
+\end{tabular}
+\end{center}
+\vspace{-0.25cm}
+\begin{center}
+\includegraphics[height=0.38\textheight]{kl_ablation_rewards.png}\\[-1pt]
+{\scriptsize Sudoku reward, LLaDA-8B + ESPO (paper Fig.~2): only $k_2$ breaks out ($0.2 \to 0.8$)}
+\end{center}
+\end{frame}
+
+% Slide 13b - KL Estimator Ablation: training dynamics ((f) Experiments --- Paper Ablation)
+\begin{frame}{Ablation: KL Estimate \& Gradient-Norm Dynamics}
+\framesubtitle{(f) Experiments --- Paper Ablation}
+\centering
+\includegraphics[width=0.92\linewidth]{kl_ablation_dynamics.png}\\[-2pt]
+{\scriptsize Top: KL estimate; bottom: gradient norm (paper Fig.~6, Sudoku)}
+\vspace{0.05cm}
+\footnotesize
+\begin{itemize}
+    \setlength{\itemsep}{0pt}
+    \item \textbf{$k_1$:} estimate plunges to $\approx -150$; gradient norm grows unchecked (no KL constraint).
+    \item \textbf{$k_2$:} KL rises smoothly to $\approx 0.5$ as reward climbs; gradient norm stays $< 0.1$.
+    \item \textbf{$k_3$:} $\approx 0$ most of the time, but isolated spikes ($\geq 4$) in estimate and gradient.
+\end{itemize}
+\end{frame}
+
 % Slide 13 - Our Setup ((f) Experiments --- Reproduction)
 \begin{frame}{Our Setup: Model \& Experimental Stack}
 \framesubtitle{(f) Experiments --- Reproduction}
