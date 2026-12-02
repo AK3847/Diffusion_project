@@ -35,6 +35,8 @@
 
 \usepackage{xcolor}
 \usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
 
 % Slide title background color
 \definecolor{background}{HTML}{adb5bd}
@@ -220,11 +222,58 @@ Abdul Kadir Nalawala (2026701019), Mohd. Zeeshan (2025901020) \\
     \item \textbf{Bidirectional Global Context:} Every token conditions on both past and future context simultaneously via iterative denoising:
     \vspace{-0.15cm}
     \begin{equation*}
-        [\text{M}, y^{1}, \text{M}, y^{3}, \dots, y^{L}] \;\xrightarrow{\quad \text{denoise} \quad} \; y
+        [y^{1}, \text{M}, y^{3}, \text{M}, \dots, y^{L}] \;\xrightarrow{\quad \text{denoise} \quad} \; y
     \end{equation*}
     \vspace{-0.2cm}
     \item \textbf{Flexible \& Parallel Decoding:} Generates sequences in sub-linear steps ($K \ll L$) and natively supports tasks requiring holistic consistency (e.g., planning, infilling).
 \end{itemize}
+\end{frame}
+
+% Slide 3b - Causal vs Bidirectional Attention ((a) Problem Statement & Motivation)
+\begin{frame}{Causal vs.\ Bidirectional Attention}
+\framesubtitle{(a) Problem Statement \& Motivation}
+\centering
+\definecolor{arCol}{HTML}{3B5BA5}
+\definecolor{biCol}{HTML}{B5483B}
+\begin{tikzpicture}[
+  tok/.style={draw, thick, rounded corners=2pt, minimum width=0.95cm, minimum height=0.55cm, font=\footnotesize, fill=white},
+  cell/.style={draw=gray!60, minimum size=0.36cm, inner sep=0pt},
+]
+% ---------- Left: autoregressive ----------
+\node[font=\small\bfseries, text=arCol] at (1.875,2.05) {Autoregressive (causal)};
+\foreach \w [count=\i] in {The,cat,sat,down} {
+  \node[tok, draw=arCol] (a\i) at ({(\i-1)*1.25},0) {\w};
+  \node[font=\scriptsize, below=1pt] at (a\i.south) {$y^{\i}$};
+}
+\foreach \i/\j in {1/2,1/3,1/4,2/3,2/4,3/4}
+  \draw[-{Stealth[length=4pt]}, thick, arCol!80] (a\i.north) to[out=65,in=115] (a\j.north);
+% mask matrix (rows = query, cols = key)
+\foreach \r in {1,...,4} \foreach \c in {1,...,4}
+  \node[cell] at ({1.335+(\c-1)*0.36},{-1.5-(\r-1)*0.36}) {};
+\foreach \r/\c in {1/1,2/1,2/2,3/1,3/2,3/3,4/1,4/2,4/3,4/4}
+  \node[cell, fill=arCol!70] at ({1.335+(\c-1)*0.36},{-1.5-(\r-1)*0.36}) {};
+\node[font=\tiny, anchor=east] at (1.1,-2.04) {query $\downarrow$};
+\node[font=\tiny] at (1.875,-1.18) {key $\rightarrow$};
+\node[font=\scriptsize, align=center, text width=5.6cm] at (1.875,-3.3)
+  {$y^k$ sees only $y^{<k}$ (lower-triangular mask)\\ $\Rightarrow$ 1 token per step, $L$ steps};
+
+% ---------- Right: bidirectional ----------
+\begin{scope}[xshift=5.9cm]
+\node[font=\small\bfseries, text=biCol] at (1.875,2.05) {Masked diffusion (bidirectional)};
+\foreach \w [count=\i] in {The,cat,sat,down} {
+  \node[tok, draw=biCol] (b\i) at ({(\i-1)*1.25},0) {\w};
+  \node[font=\scriptsize, below=1pt] at (b\i.south) {$y^{\i}$};
+}
+\foreach \i/\j in {1/2,1/3,1/4,2/3,2/4,3/4}
+  \draw[{Stealth[length=4pt]}-{Stealth[length=4pt]}, thick, biCol!80] (b\i.north) to[out=65,in=115] (b\j.north);
+\foreach \r in {1,...,4} \foreach \c in {1,...,4}
+  \node[cell, fill=biCol!70] at ({1.335+(\c-1)*0.36},{-1.5-(\r-1)*0.36}) {};
+\node[font=\tiny, anchor=east] at (1.1,-2.04) {query $\downarrow$};
+\node[font=\tiny] at (1.875,-1.18) {key $\rightarrow$};
+\node[font=\scriptsize, align=center, text width=5.6cm] at (1.875,-3.3)
+  {every $y^k$ sees all tokens (full mask)\\ $\Rightarrow$ unmask many per step, $K \ll L$ steps};
+\end{scope}
+\end{tikzpicture}
 \end{frame}
 
 % Slide 4 - Iterative Denoising in Masked dLLMs ((a) Problem Statement & Motivation)
