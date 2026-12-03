@@ -706,6 +706,44 @@ To create an arithmetic expression that evaluates to exactly 95 using the number
 \end{enumerate}
 \end{frame}
 
+% Slide 18b - GRPO vs ESPO vs CMPO ((h) New Results and Algorithms)
+\begin{frame}[shrink=10]{GRPO vs.\ ESPO vs.\ CMPO: Objectives}
+\framesubtitle{(h) New Results and Algorithms}
+\footnotesize
+\textbf{GRPO} --- autoregressive, per-token ratio $\rho_k = \pi_\theta(y_k \mid x, y_{<k}) \,/\, \pi_{\theta_{\text{old}}}(y_k \mid x, y_{<k})$:
+\vspace{-0.2cm}
+\begin{equation*}
+\begin{aligned}
+    \mathcal{J}_{\text{GRPO}} &= \mathbb{E}\!\left[\frac{1}{G}\sum_{i=1}^G \frac{1}{|y^{(i)}|}\sum_{k=1}^{|y^{(i)}|} \min\!\left(\rho_k^{(i)} \hat{A}^{(i)},\, \operatorname{clip}(\rho_k^{(i)}, 1\pm\epsilon)\hat{A}^{(i)}\right)\right] \\
+    &\quad - \beta\,\mathbb{KL}_{k_3}(\pi_\theta \,\|\, \pi_{\text{ref}})
+\end{aligned}
+\end{equation*}
+
+\vspace{-0.1cm}
+\textbf{ESPO} --- dLLM, sequence as one action, $\rho_{\text{seq}} = \exp\!\big(\tfrac{1}{L}[\mathcal{L}_\theta(y \mid x) - \mathcal{L}_{\theta_{\text{old}}}(y \mid x)]\big)$:
+\vspace{-0.2cm}
+\begin{equation*}
+\begin{aligned}
+    \mathcal{J}_{\text{ESPO}} &= \mathbb{E}\!\left[\frac{1}{G}\sum_{i=1}^G \min\!\left(\rho_{\text{seq}}^{(i)} \hat{A}^{(i)},\, \operatorname{clip}(\rho_{\text{seq}}^{(i)}, 1\pm\epsilon)\hat{A}^{(i)}\right)\right] \\
+    &\quad - \beta\,\mathbb{E}_y\!\left[\tfrac{1}{2}\big(\mathcal{L}_\theta(y \mid x) - \mathcal{L}_{\text{ref}}(y \mid x)\big)^2\right]
+\end{aligned}
+\end{equation*}
+
+\vspace{-0.1cm}
+\textbf{CMPO (ours)} --- $G$ branches from shared masked $z_p$, $w_{p,g} = \operatorname{softmax}(\hat{A}_{p,g}/\tau)$:
+\vspace{-0.2cm}
+\begin{equation*}
+\begin{aligned}
+    \mathcal{L}_{\text{CMPO}} &= -\frac{1}{P_{\text{act}}} \sum_{p=1}^{P_{\text{act}}} \sum_{g=1}^{G} w_{p,g} \left(\frac{1}{|M_p|}\sum_{i \in M_p} \log \pi_\theta(y_{p,i}^{(g)} \mid z_p)\right) \\
+    &\quad + \frac{\beta}{P_{\text{act}}} \sum_{p=1}^{P_{\text{act}}} \mathbb{KL}_{\text{vocab}}\!\left(\pi_\theta(\cdot \mid z_p) \,\|\, \pi_{\text{ref}}(\cdot \mid z_p)\right)
+\end{aligned}
+\end{equation*}
+
+\vspace{-0.1cm}
+\scriptsize
+All three share the group-relative advantage $\hat{A} = (r - \operatorname{mean}(r)) / (\operatorname{std}(r) + \delta)$; GRPO/ESPO maximize $\mathcal{J}$, CMPO minimizes $\mathcal{L}$.
+\end{frame}
+
 % Slide 19 - CMPO Results: Sudoku ((i) New Experimental Results)
 \begin{frame}{CMPO Results: 4$\times$4 Sudoku}
 \framesubtitle{(i) New Experimental Results}
