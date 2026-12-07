@@ -1,131 +1,115 @@
-# ESPO Implementation
+# Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective
 
-Clean, minimal, pure-PyTorch implementation of **ESPO: ELBO-based Sequence-level Policy Optimization** ([arXiv:2512.03759](https://arxiv.org/abs/2512.03759), `ML-GSAI/ESPO`).
+Pure-PyTorch implementation of **ESPO: ELBO-based Sequence-level Policy Optimization** ([arXiv:2512.03759](https://arxiv.org/abs/2512.03759), `ML-GSAI/ESPO`) ported to single-GPU block-diffusion models (`JetLM/SDAR-1.7B-Chat`), alongside our single-pass **CMPO** (*Counterfactual Mask-Branching Policy Optimization*) extension and cold-start SFT warm-up utilities.
 
 ## Codebase Map
 
 | File | Responsibility |
 | :--- | :--- |
 | `espo/config.py` | `ESPOConfig` dataclass with model, generation, RL, and optimizer settings |
-| `espo/diffusion.py` | MDLM loader (`load_mdlm`), semi-autoregressive `generate`, deterministic `forward_process`, coupled MC `estimate_elbo` |
-| `espo/loss.py` | Sequence-level stabilized importance ratio `espo_loss` (Eq. 7–8) and `compute_kl` (`k1`, `k2`, `k3`) |
-| `espo/tasks.py` | Verifiable prompts, datasets/synthetic generators, and scorers for `sudoku`, `countdown`, and `gsm8k` |
-| `espo/trainer.py` | Pure-PyTorch `ESPOTrainer` (rollout, group advantage, antithetic mask sharing, `mu` policy updates, `disable_adapter()` ref policy) |
-| `train.py` | CLI for ESPO RL fine-tuning (`--config configs/*.yaml`, CLI flags override) |
+| `espo/diffusion.py` | MDLM / SDAR loader (`load_mdlm`), KV-cached block-diffusion `generate`, coupled MC `estimate_elbo`, and 4-D block-causal ELBO masks |
+| `espo/loss.py` | Length-normalized sequence-level importance ratio `espo_loss` and `compute_kl` (`k1`, `k2`, `k3`) |
+| `espo/trainer.py` | `ESPOTrainer` (rollouts, group advantage, antithetic mask sharing, $\mu$ inner updates, `disable_adapter()` reference policy) |
+| `espo/cmpo.py` | `CMPOConfig` and `CMPOTrainer` (base rollout, uncertainty masking, counterfactual branching, single-pass update + exact vocabulary KL) |
+| `espo/tasks.py` | Prompts, dataset loaders/generators, and verifiable scorers for `sudoku`, `countdown`, and `gsm8k` |
+| `train.py` | CLI entrypoint for **ESPO** (`--config configs/*.yaml` + CLI overrides) |
+| `train_cmpo.py` | CLI entrypoint for **CMPO** fine-tuning |
+| `sft_sudoku.py` | 120-step block-diffusion cold-start SFT warm-up on the 4×4 Sudoku train split |
+| `sft_countdown.py` | Cold-start block-diffusion SFT warm-up on the Countdown train split |
+| `evaluate.py` | CLI for evaluating base, SFT, ESPO, or CMPO checkpoints across generation lengths |
 | `configs/` | YAML hyperparameter files (`countdown_sdar.yaml`) |
-| `scripts/` | Remote setup, `train.sh` launcher, Countdown eval |
-| `evaluate.py` | CLI for evaluating base or ESPO-tuned checkpoints across sequence lengths |
-| `tests/test_espo.py` | Unit tests for forward masking, coupled ELBO edge cases, KL estimators, loss, and task verifiers |
+| `scripts/` | `setup_remote.sh`, `train.sh` launcher, `eval_countdown_sdar.sh` |
+| `tests/` | Unit tests (`test_espo.py`, `test_cmpo.py`) |
 
 ## Published Checkpoints (Hugging Face)
 
 Base backbone: [`JetLM/SDAR-1.7B-Chat`](https://huggingface.co/JetLM/SDAR-1.7B-Chat) (LoRA adapters, $r=64, \alpha=64$).
 
-### 4x4 Sudoku (Empty-Cell Reward)
+### 4×4 Sudoku (Empty-Cell Reward, `n = 500`)
 
-| Method | Result | Hugging Face Repo |
+| Method | Result (`start -> end`) | Hugging Face Repo |
 | :--- | :--- | :--- |
-| SFT Warmstart + CMPO | `65.7% -> 83.4%` | [`ZappY-AI/sdar-1.7b-cmpo-sudoku`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-sudoku) |
-| SFT Warmstart + ESPO | `66.4% -> 68.2%` | [`ZappY-AI/sdar-1.7b-espo-sudoku-sft`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-sudoku-sft) |
+| SFT Warmstart + CMPO | **`65.7% -> 83.4%`** (`50.8%` peak exact) | [`ZappY-AI/sdar-1.7b-cmpo-sudoku`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-sudoku) |
+| SFT Warmstart + ESPO | `66.4% -> 68.2%` (`30.4%` exact) | [`ZappY-AI/sdar-1.7b-espo-sudoku-sft`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-sudoku-sft) |
 | ESPO (Zero-SFT) | `21.7% -> 26.5%` | [`ZappY-AI/sdar-1.7b-espo-sudoku`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-sudoku) |
 | CMPO (Zero-SFT) | `21.3% -> 24.0%` | [`ZappY-AI/sdar-1.7b-cmpo-sudoku-zerosft`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-sudoku-zerosft) |
 
-### Countdown
+### Countdown (`n = 256`) & GSM8K (`n = 1,319`)
 
-| Method | Result | Hugging Face Repo |
-| :--- | :--- | :--- |
-| ESPO (Zero-SFT) | `5.9% -> 48.8%` | `TODO` |
-| CMPO (Zero-SFT) | `10.2% -> 25.0%` | [`ZappY-AI/sdar-1.7b-cmpo-countdown`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-countdown) |
+| Benchmark | Method | Result (`start -> end`) | Hugging Face Repo |
+| :--- | :--- | :--- | :--- |
+| Countdown | **ESPO (Zero-SFT)** | **`5.9% -> 48.8%`** | [`okabdul/SDAR_countdown`](https://huggingface.co/okabdul/SDAR_countdown) |
+| Countdown | CMPO (Zero-SFT) | `10.2% -> 25.0%` (`27.0%` peak) | [`ZappY-AI/sdar-1.7b-cmpo-countdown`](https://huggingface.co/ZappY-AI/sdar-1.7b-cmpo-countdown) |
+| GSM8K | **ESPO** | **`66.0% -> 68.6%`** | [`ZappY-AI/sdar-1.7b-espo-gsm8k`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-gsm8k) |
+| GSM8K | CMPO | `57.5% -> 65.4%` (`66.8%` peak) | — |
 
-### GSM8K
+## Setup
 
-| Method | Result | Hugging Face Repo |
-| :--- | :--- | :--- |
-| ESPO | `66.0% -> 68.6%` | [`ZappY-AI/sdar-1.7b-espo-gsm8k`](https://huggingface.co/ZappY-AI/sdar-1.7b-espo-gsm8k) |
-| CMPO | `57.5% -> 65.4%` | — |
-
-## Hardware & Model Selection
-
-- **Detected machine**: NVIDIA GeForce RTX 5060 Ti (**16 GB VRAM**, Blackwell `sm_120`), **32 GB RAM**, Windows.
-- **Why not `LLaDA-8B-Instruct`?**: `LLaDA-8B-Instruct` requires ~16 GB just for BF16 weights plus ~5.4 GB for LoRA $r=128$ and Adam states (~21.5 GB before activations), so it cannot run faithfully on a 16 GB GPU without 4-bit quantization (which introduces quantization noise into ELBO likelihood ratios).
-- **Recommended default model**: `dllm-hub/Qwen3-0.6B-diffusion-mdlm-v0.1`
-  - ~0.6B parameters (~1.2 GB in BF16), pure full-sequence bidirectional Masked Diffusion LM (`AutoModelForMaskedLM`, unshifted logits, `<|mask|>` mask token), instruction-tuned on `tulu-3`, `smoltalk`, and `opc-sft`.
-  - Fits comfortably in 16 GB VRAM (~4–6 GB peak with BF16 + LoRA + coupled `M=2` ELBO + gradient checkpointing) and runs ~10–15x faster than 8B dLLMs.
-- **Secondary small option (for code tasks)**: `dllm-hub/Qwen2.5-Coder-0.5B-Instruct-diffusion-mdlm-v0.1` (~0.5B MDLM).
-
-## Setup (uv + CUDA 12.8 for RTX 5060 Ti)
-
+**Windows (PowerShell + CUDA 12.8):**
 ```powershell
-cd ESPO-implementation
 uv venv --python 3.12
-.\.venv\Scripts\python.exe -m pip --version # optional check
 uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 uv pip install -e .
+.\.venv\Scripts\pytest.exe -v tests/test_espo.py tests/test_cmpo.py
 ```
 
-Run unit tests:
-
-```powershell
-.\.venv\Scripts\pytest.exe -v tests/test_espo.py
+**Linux (remote GPU):**
+```bash
+bash scripts/setup_remote.sh   # creates .venv, installs CUDA torch + deps, runs unit tests
+# older CUDA driver?  TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124 bash scripts/setup_remote.sh
 ```
 
-## Remote Linux GPU (SSH): Countdown with `JetLM/SDAR-1.7B-Chat`
+Store `WANDB_API_KEY=<key>` in `.env` (git-ignored) to enable `--wandb`.
+
+## Main Commands
+
+### 1. ESPO Training (`train.py`)
+
+**Countdown** (YAML config in `configs/countdown_sdar.yaml`; CLI flags override YAML keys):
+```bash
+bash scripts/train.sh configs/countdown_sdar.yaml --share-masks          # Linux (with tmux recommended)
+python -u train.py --config configs/countdown_sdar.yaml --share-masks   # Direct CLI (Linux/Windows)
+python -u train.py --config configs/countdown_sdar.yaml --steps 10 --eval-every 0 --no-wandb   # quick timing check
+```
+
+**4×4 Sudoku (SFT warm-up -> ESPO):**
+```bash
+python -u sft_sudoku.py --model JetLM/SDAR-1.7B-Chat-b32 --steps 120 --gen-length 128 --block-length 32 --diffusion-steps 64 --output-dir runs/sudoku_sft_warmstart
+python -u train.py --task sudoku --model JetLM/SDAR-1.7B-Chat-b32 --init-adapter runs/sudoku_sft_warmstart --gen-length 128 --block-length 32 --diffusion-steps 64 --group-size 6 --prompts-per-step 4 --gen-batch-size 24 --micro-batch-size 4 --num-iterations 2 --num-mc 1 --beta 0.01 --lr 3e-6 --steps 500 --eval-every 50 --save-every 50 --run-name sdar1.7b-sudoku-sft-espo
+```
+
+**GSM8K:**
+```bash
+python -u train.py --task gsm8k --model JetLM/SDAR-1.7B-Chat-b32 --gen-length 128 --block-length 32 --diffusion-steps 64 --group-size 6 --prompts-per-step 4 --gen-batch-size 24 --micro-batch-size 4 --num-iterations 2 --num-mc 1 --beta 0.01 --lr 3e-6 --steps 250 --eval-every 50 --save-every 50 --run-name sdar1.7b-gsm8k-espo
+```
+
+### 2. CMPO Training (`train_cmpo.py`)
+
+**4×4 Sudoku (SFT warm-up -> CMPO):**
+```bash
+python -u train_cmpo.py --task sudoku --model JetLM/SDAR-1.7B-Chat-b32 --init-adapter runs/sudoku_sft_warmstart --gen-length 128 --block-length 32 --diffusion-steps 64 --group-size 6 --prompts-per-step 4 --tau 0.5 --beta 0.05 --lr 3e-5 --steps 300 --eval-every 25 --save-every 50 --run-name sdar1.7b-sudoku-sft-cmpo
+```
+
+**Countdown / GSM8K:**
+```bash
+python -u train_cmpo.py --task countdown --model JetLM/SDAR-1.7B-Chat-b32 --gen-length 256 --block-length 32 --diffusion-steps 128 --group-size 6 --prompts-per-step 4 --tau 0.5 --beta 0.05 --lr 3e-5 --steps 200 --eval-every 25 --save-every 50 --run-name sdar1.7b-countdown-cmpo
+python -u train_cmpo.py --task gsm8k --model JetLM/SDAR-1.7B-Chat-b32 --gen-length 128 --block-length 32 --diffusion-steps 64 --group-size 6 --prompts-per-step 4 --tau 0.5 --beta 0.05 --lr 3e-5 --steps 250 --eval-every 25 --save-every 50 --run-name sdar1.7b-gsm8k-cmpo
+```
+
+### 3. Evaluation (`evaluate.py`)
 
 ```bash
-# on the remote machine
-git clone https://github.com/AK3847/Diffusion_project.git   # no --recursive needed; data is bundled
-cd Diffusion_project/ESPO-implementation
-export HF_HOME=/path/to/big/disk/hf_cache                  # optional
-bash scripts/setup_remote.sh                                # uv venv + torch (cu128) + deps + unit tests
-# older driver?  TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124 bash scripts/setup_remote.sh
+# Base or single adapter on Countdown
+bash scripts/eval_countdown_sdar.sh
+ADAPTER=runs/countdown_espo/step_500 bash scripts/eval_countdown_sdar.sh
 
-echo 'WANDB_API_KEY=<key>' > .env                            # for W&B logging (git-ignored)
-
-tmux new -s espo                                            # survives SSH disconnects (Ctrl-b d to detach)
-bash scripts/eval_countdown_sdar.sh                         # base model on the 256-problem test set
-bash scripts/train.sh configs/countdown_sdar.yaml           # ESPO training
-ADAPTER=runs/<run>/step_500 bash scripts/eval_countdown_sdar.sh
+# SFT warmstart + RL adapter on 4x4 Sudoku
+python -u evaluate.py --task sudoku --model JetLM/SDAR-1.7B-Chat-b32 --init-adapter runs/sudoku_sft_warmstart --adapter-path runs/sdar1.7b-sudoku-sft-cmpo/step_300 --gen-lengths 128 --block-length 32 --steps-divisor 2 --confidence-threshold 0.9 --batch-size 32
 ```
 
-### Hyperparameters live in a YAML config
+## Notes
 
-`configs/countdown_sdar.yaml` holds every training setting (keys = `train.py` flag names with `_`),
-annotated with the paper's values. Edit it, or copy it to a new file per experiment. Any flag passed
-after the config overrides it:
-
-```bash
-bash scripts/train.sh configs/countdown_sdar.yaml --steps 10 --eval-every 0 --no-wandb   # timing test
-bash scripts/train.sh configs/countdown_sdar.yaml --num-iterations 8 --run-name mu8
-GPU=1 bash scripts/train.sh configs/my_experiment.yaml
-```
-
-Booleans are `true`/`false` in YAML and `--flag` / `--no-flag` on the CLI. Unknown keys are rejected.
-Each run writes to `runs/<run_name>/`: `train.log`, `resolved_args.yaml` (the exact merged settings),
-`metrics.jsonl`, `eval_history.jsonl`, and LoRA adapters in `step_N/`. If memory is tight, lower
-`gen_batch_size`, `micro_batch_size`, `eval_batch_size`.
-
-**Countdown data = ESPO paper**: training prompts from `Jiayi-Pan/Countdown-Tasks-3to4` (train split,
-3-number problems), test on `data/countdown_cd3_test.jsonl` (256 problems, copied from
-`ESPO/dataset/`). Prompt text and reward (1.0 correct / 0.1 has `<answer>` / 0.0) match the ESPO repo.
-
-**SDAR specifics** (auto-enabled when the model name contains `sdar`): loaded as native
-`Qwen3ForCausalLM` (no `flash-attn` needed), block diffusion with block length 4 (SDAR's training
-block size), block-causal prompt attention with the prompt padded to a multiple of the block length,
-exact block KV cache, and per-row stopping at `<|endoftext|>` / `<|im_end|>`.
-
-## Workflow: Base Eval -> ESPO Fine-Tuning -> Tuned Eval
-
-1. **Evaluate Base Model** (e.g., 4x4 Sudoku at lengths 64 and 128, or GSM8K at length 128):
-```powershell
-.\.venv\Scripts\python.exe evaluate.py --task sudoku --num-samples 100 --gen-lengths 64 128
-```
-
-2. **Fine-Tune with ESPO** (using $k_2$ KL, coupled sampling, $M=1$, $\mu=2$, ~3–5 GB VRAM):
-```powershell
-.\.venv\Scripts\python.exe train.py --task sudoku --gen-length 64 --diffusion-steps 32 --steps 200 --output-dir runs/sudoku_k2
-```
-
-3. **Evaluate Fine-Tuned Model**:
-```powershell
-.\.venv\Scripts\python.exe evaluate.py --task sudoku --adapter-path runs/sudoku_k2/step_200 --num-samples 100 --gen-lengths 64 128
-```
+- **Outputs per run (`runs/<run_name>/`):** `train.log`, `resolved_args.yaml`, `config.json`, `metrics.jsonl`, `eval_history.jsonl`, and LoRA weights under `step_<N>/`.
+- **YAML overrides:** `configs/*.yaml` keys match `train.py` flags with `_` instead of `-`; booleans take `true`/`false` in YAML and `--flag` / `--no-flag` on the CLI.
+- **Countdown benchmark data:** training prompts load from `Jiayi-Pan/Countdown-Tasks-3to4` (3-number subset), and testing uses the bundled `data/countdown_cd3_test.jsonl` (256 problems, matching `ESPO/dataset/`).
+- **SDAR auto-configuration:** passing an `SDAR` model automatically enables native `Qwen3ForCausalLM` loading (no `flash-attn` required), block-causal attention masks, exact block KV cache, and `<|endoftext|>`/`<|im_end|>` row stopping.
