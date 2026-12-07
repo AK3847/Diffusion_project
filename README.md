@@ -1,6 +1,6 @@
 # Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective
 
-> **Course:** Diffusion Models for Generative AI — MA7.510 (M26)
+> **Course:** Diffusion Models for Generative AI — CS7.510 (M26)
 > **Team:** *We got Latent!* — Abdul Kadir Nalawala & Mohd. Zeeshan
 > **Reference Paper:** Ou et al. (2025), [*Principled RL for Diffusion LLMs Emerges from a Sequence-Level Perspective*](https://arxiv.org/abs/2512.03759) (`arXiv:2512.03759`)
 
